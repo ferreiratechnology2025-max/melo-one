@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "contract_version": "2.0",
+  "plugin_id": "artifact_plugin",
+  "version": "1.0.0",
+  "code_hash": "sha256:a6a8c7b1cc509b2fd03eae575c18c946d353c6bc23a1932862e1db5e6128c72a",
+  "runtime": "python3.11",
+  "dependencies": [],
+  "external_resources": [],
+  "timeout_seconds": 30,
+  "max_output_bytes": 1000000,
+  "requires_verification": true,
+  "trust": "untrusted",
+  "purpose": "Create and independently inspect structured artifacts inside a mission workspace.",
+  "permissions": ["workspace.read", "workspace.write"],
+  "entrypoint": "plugin.py:run",
+  "capabilities": [
+    {
+      "id": "artifact.create",
+      "purpose": "Create a structured JSON artifact in the mission workspace.",
+      "input_schema": {"type": "object", "required": ["artifact_name", "title", "body", "metadata"]},
+      "output_schema": {"type": "object", "required": ["artifact_path", "sha256"]},
+      "permissions": ["workspace.write"],
+      "execution_limits": {"workspace_only": true, "max_bytes": 100000},
+      "possible_effects": ["creates_or_replaces_one_workspace_file"],
+      "evidence_produced": ["artifact_path", "sha256", "bytes"],
+      "error_conditions": ["path_traversal", "workspace_write_failure"],
+      "verifier_capability": "artifact.inspect"
+    },
+    {
+      "id": "artifact.inspect",
+      "purpose": "Read one structured artifact and objectively check supplied acceptance criteria.",
+      "input_schema": {"type": "object", "required": ["artifact_path", "criteria"]},
+      "output_schema": {"type": "object", "required": ["evidence", "all_passed"]},
+      "permissions": ["workspace.read"],
+      "execution_limits": {"workspace_only": true, "max_bytes": 100000},
+      "possible_effects": ["reads_one_workspace_file"],
+      "evidence_produced": ["checks", "sha256", "all_passed"],
+      "error_conditions": ["path_escape", "invalid_json", "file_missing"]
+    },
+    {
+      "id": "artifact.publish",
+      "purpose": "Mark an artifact as ready for a separately approved external handoff.",
+      "input_schema": {"type": "object", "required": ["artifact_path"]},
+      "output_schema": {"type": "object", "required": ["publication_marker"]},
+      "permissions": ["workspace.write"],
+      "requires_approval": true,
+      "execution_limits": {"workspace_only": true, "max_bytes": 100000},
+      "possible_effects": ["creates_one_workspace_publication_marker"],
+      "evidence_produced": ["publication_marker"],
+      "error_conditions": ["path_escape", "workspace_write_failure"]
+    }
+  ]
+}

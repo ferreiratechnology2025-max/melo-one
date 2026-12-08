@@ -1,0 +1,23 @@
+MELO ONE — avisos de componentes distribuídos
+
+Este inventário é uma fotografia dos componentes diretamente usados na build PRODUCT-004.
+As licenças completas e os avisos das dependências transitivas devem ser revisados antes de uma
+distribuição comercial pública.
+
+Interface
+- Electron 45.6.1 — MIT — https://github.com/electron/electron/blob/main/LICENSE
+- React 19.3.1 — MIT — https://github.com/facebook/react/blob/main/LICENSE
+- React DOM 19.3.1 — MIT — https://github.com/facebook/react/blob/main/LICENSE
+- @assistant-ui/react 0.15.38 — MIT — https://github.com/assistant-ui/assistant-ui/blob/main/LICENSE
+- lucide-react 0.468.0 — ISC — https://github.com/lucide-icons/lucide/blob/main/LICENSE
+
+Backend de voz e reconhecimento
+- edge-tts 7.4.2 — licença declarada pelo projeto — https://github.com/rany2/edge-tts
+- faster-whisper 1.2.1 — MIT — https://github.com/SYSTRAN/faster-whisper/blob/master/LICENSE
+- ctranslate2 4.8.2 — MIT — https://github.com/OpenNMT/CTranslate2/blob/master/LICENSE
+- PyAV 18.1.0 — licença declarada pelo projeto — https://github.com/PyAV-Org/PyAV/blob/main/LICENSE.txt
+- NumPy 2.3.5 — BSD-3-Clause e avisos de bibliotecas incluídas — https://numpy.org/doc/stable/license.html
+
+O OpenCode não é copiado para este instalador. Quando já instalado no Windows, ele continua sendo
+descoberto pelo Mission Broker; quando ausente, o aplicativo permanece utilizável para conversa e
+configuração, mas não declara executor técnico operacional.

@@ -1,0 +1,80 @@
+{
+  "name": "jarvis-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "description": "Assistente pessoal de trabalho MELO ONE",
+  "author": "Ferreira Technology",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "desktop": "npm run build && electron electron/main.cjs",
+    "package:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File ../packaging/build_backend.ps1",
+    "dist": "npm run build && npm run package:backend && electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "@assistant-ui/react": "^0.15.38",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1"
+  },
+  "build": {
+    "appId": "com.ferreira-technology.melo-one",
+    "productName": "MELO ONE",
+    "asar": true,
+    "directories": {
+      "output": "../release"
+    },
+    "files": [
+      "electron/main.cjs",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../build/backend/melo-one-backend.exe",
+        "to": "backend/melo-one-backend.exe"
+      },
+      {
+        "from": "dist",
+        "to": "ui-dist"
+      },
+      {
+        "from": "public/melo-one.ico",
+        "to": "ui-public/melo-one.ico"
+      },
+      {
+        "from": "../packaging/THIRD-PARTY-NOTICES.txt",
+        "to": "THIRD-PARTY-NOTICES.txt"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "public/melo-one.ico",
+      "artifactName": "MELO-ONE-Setup-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "MELO ONE",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

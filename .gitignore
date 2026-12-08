@@ -1,0 +1,66 @@
+# Runtime data: profiles, protected secrets, memory, SQLite and learned knowledge.
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Mission workspaces and local execution evidence.
+runs/
+probes/**/logs/
+probes/
+
+# Historical internal audit reports and execution transcripts.
+docs/*
+!docs/ARCHITECTURE.md
+docs/CONTROL_OS_ARCHITECTURE_REVIEW_*.md
+docs/DSH_ACP_PROBE_*.md
+docs/M01_*
+docs/M02_*
+docs/M03C_*
+docs/M03D_*
+docs/M03F_*
+docs/M03G_*
+docs/M03H_*
+docs/M03I_BC_*
+docs/M03I_D_*
+docs/MISSAO_*
+
+# Generated builds, installers and local test artefacts.
+build/
+release/
+ui/dist/
+ui/node_modules/
+*.blockmap
+*.log
+
+# Python and test caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local configuration and credentials.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.secret
+credentials.json
+credentials.json.*
+secrets.json
+secrets.json.*
+tokens.json
+tokens.json.*
+
+# Editor and operating-system files.
+.impeccable/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
