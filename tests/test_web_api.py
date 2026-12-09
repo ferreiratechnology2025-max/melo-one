@@ -3,6 +3,7 @@ import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from control_os.cognitive import CognitiveAssistant
@@ -50,6 +51,33 @@ class WebApiTests(unittest.TestCase):
                 status, artifacts = get(f"/api/missions/{mission['mission_id']}/artifacts")
                 self.assertEqual(status, 200)
                 self.assertEqual(artifacts["artifacts"], [])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                broker.close()
+
+    def test_executor_test_requires_explicit_cost_confirmation(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, db_path=root / "data" / "missions.db", codex_path="codex-not-installed")
+            static_root = root / "ui" / "dist"
+            static_root.mkdir(parents=True)
+            server = JarvisHTTPServer(("127.0.0.1", 0), JarvisRequestHandler, broker, static_root)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            request = Request(
+                base + "/api/executors/test",
+                data=json.dumps({"executor": "codex"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(request, timeout=3)
+                self.assertEqual(context.exception.code, 409)
+                self.assertIn("consumir tokens", context.exception.read().decode())
             finally:
                 server.shutdown()
                 server.server_close()

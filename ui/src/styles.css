@@ -338,6 +338,14 @@ a { color: inherit; text-decoration: none; }
 .executor-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 15px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-deep); }
 .executor-card strong { color: var(--ink); font-size: 13px; }
 .executor-card-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; flex-shrink: 0; }
+.executor-checks { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 9px; color: var(--muted-strong); font-size: 10px; }
+.executor-validation { display: grid; gap: 4px; margin-top: 12px; padding: 9px 10px; border-left: 2px solid var(--line-strong); background: var(--surface); color: var(--muted-strong); font-size: 10px; line-height: 1.45; }
+.executor-validation.passed { border-color: var(--cyan); }
+.executor-validation.failed, .executor-validation.stale { border-color: var(--red); }
+.executor-validation.running { border-color: var(--amber); }
+.executor-validation strong { color: var(--ink); font-size: 10px; }
+.executor-error { color: var(--red) !important; }
+.executor-guidance { color: var(--amber) !important; }
 .executor-options { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; color: var(--muted); font-size: 10px; }
 .executor-options label { display: inline-flex; align-items: center; gap: 5px; }
 .executor-path { display: grid; gap: 5px; margin-top: 10px; color: var(--muted); font-size: 10px; }
@@ -407,6 +415,9 @@ input[type="checkbox"] { accent-color: var(--blue); }
   .decision-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .decision-row { display: grid; }
   .decision-actions { justify-content: flex-start; }
+  .executor-card { align-items: stretch; flex-direction: column; }
+  .executor-card-actions { align-items: flex-start; flex-direction: row; flex-wrap: wrap; }
+  .executor-path input { width: 100%; }
   .knowledge-title { width: 100%; }
   .knowledge-fields { grid-template-columns: 1fr; }
   .knowledge-fields .field-wide { grid-column: auto; }

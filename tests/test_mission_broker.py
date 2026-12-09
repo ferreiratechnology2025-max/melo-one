@@ -120,6 +120,78 @@ class MissionBrokerTests(unittest.TestCase):
             finally:
                 restored.close()
 
+    def test_executor_validation_requires_execution_and_is_bound_to_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path=sys.executable)
+            replacement = root / "replacement-codex.exe"
+            replacement.write_text("placeholder", encoding="utf-8")
+
+            def fake_run(mission_id, additional_dirs=None):
+                mission = broker.show(mission_id)
+                workspace = Path(mission["workspace"])
+                (workspace / "melo_executor_probe.txt").write_text("MELO_EXECUTOR_PROBE_OK", encoding="utf-8")
+                final = workspace.parent / "fake-final-message.md"
+                final.write_text("MELO_EXECUTOR_PROBE_OK", encoding="utf-8")
+                broker._update(
+                    mission_id,
+                    status="COMPLETED",
+                    ended_at=broker._now(),
+                    return_code=0,
+                    final_message=str(final),
+                    result_json=json.dumps({"event_count": 1, "telemetry": {"duration_seconds": 0.1, "cost_status": "unknown"}}),
+                )
+                return broker.show(mission_id)
+
+            try:
+                with patch.object(broker, "run", side_effect=fake_run) as run:
+                    result = broker.test_executor("codex")
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["checks"]["execution"], "passed")
+                self.assertEqual(result["checks"]["verification"], "passed")
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(broker.list(), [])
+                self.assertEqual(broker.learned_knowledge(), [])
+                card = next(item for item in broker.available_executors() if item["id"] == "codex")
+                self.assertEqual(card["validation_status"], "passed")
+                self.assertTrue(card["operational"])
+
+                broker.update_executor_settings("codex", path=str(replacement))
+                stale = next(item for item in broker.available_executors() if item["id"] == "codex")
+                self.assertEqual(stale["validation_status"], "stale")
+                self.assertFalse(stale["operational"])
+            finally:
+                broker.close()
+
+    def test_executor_validation_surfaces_native_cline_hub_cause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", cline_path=sys.executable)
+            broker._cline_info = lambda: {
+                "version": "test",
+                "provider": "agnes",
+                "model": "agnes-3.0-flash",
+                "configured": True,
+                "auth_method": "api_key",
+                "operational": False,
+            }
+            try:
+                with patch.object(
+                    broker,
+                    "run",
+                    return_value={
+                        "status": "FAILED",
+                        "error": "Cline terminou. Causa nativa: Hub command session.create timed out",
+                        "result": {"telemetry": {}},
+                    },
+                ):
+                    result = broker.test_executor("cline")
+                self.assertFalse(result["ok"])
+                self.assertIn("session.create timed out", result["error"])
+                self.assertIn("cline doctor fix", result["guidance"])
+            finally:
+                broker.close()
+
     def test_automatic_selection_records_allowed_executor_and_reason(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

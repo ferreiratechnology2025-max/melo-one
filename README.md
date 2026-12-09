@@ -30,7 +30,7 @@ Para desenvolvimento a partir do código-fonte:
 - Os CLIs desejados devem estar instalados e autenticados por seus mecanismos oficiais.
 
 Para o instalador Windows x64, o usuário final não precisa instalar Python ou Node.js. O backend
-Python e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.0.exe`; a inteligência,
+O backend Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.1.exe`; a inteligência,
 credenciais e executores continuam sendo configurados no primeiro uso.
 
 - SQLite é usado para missões, memória conversacional, configurações e aprendizado aprovado.
@@ -64,16 +64,16 @@ npm install
 npm run dist
 ```
 
-O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.0.exe`, com atalho no Menu
+O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.1.exe`, com atalho no Menu
 Iniciar e na área de trabalho, opção de diretório de instalação e desinstalador. O banco, as
 configurações, a memória, as missões e a chave protegida ficam no diretório de dados do usuário do
 Electron, fora da instalação; a desinstalação não apaga esses dados.
 
-PRODUCT-004 foi validado em instalação limpa: inicialização, onboarding até a configuração de
+PRODUCT-004 e HOTFIX-001 foram validados em instalação limpa: inicialização, onboarding até a configuração de
 Agnes, health check, descoberta dos executores instalados, reinício com o banco preservado e
 desinstalação com dados do usuário preservados. A build validada foi x64, Electron 45.6.1,
-backend PyInstaller 6.20.0, instalador de aproximadamente 232 MB e SHA-256
-`C560DAEAC06AD9141836B1549CA5A71662979CAF164B0476D316698B11129D7C`.
+backend PyInstaller 6.20.0. O instalador 0.1.0-alpha e seu hash anterior são preservados; o
+hash do 0.1.1-alpha é informado junto do instalador gerado para esta release.
 
 O instalador não copia credenciais, histórico, projetos, tokens ou `data` do ambiente de
 desenvolvimento. OpenCode não é copiado: se já estiver instalado, o MELO ONE o descobre pelo
@@ -104,7 +104,10 @@ Após uma falha de execução ou reprovação, Agnes diagnostica a causa prováv
 
 Agnes recebe o histórico de duração, qualidade, tentativas, correções, consumo e custo conhecido dos executores. Esses indicadores orientam a adequação da seleção, sem transformar o broker em um ranking rígido de menor preço.
 
-Prova real da EXCELÊNCIA-003: uma missão foi selecionada automaticamente para o Cline por Agnes (`agnes-3.0-flash`) e aprovada após produzir um artefato de telemetria. A execução registrou ferramentas nativas, zero intervenções humanas e custo real desconhecido (`partial`), sem tarifa inventada.
+Há evidência histórica de uma missão aprovada pelo Cline, mas a revalidação do HOTFIX-001 pela
+interface encontrou indisponibilidade externa no hub nativo: `session.create` excede o timeout de
+30 segundos. A causa e a orientação ficam visíveis no cartão; nenhuma resposta `--version` conta
+como prova operacional.
 
 Somente uma entrega `APPROVED` pode ser incorporada ao aprendizado permanente em `data/learned_knowledge/`. Agnes seleciona os artefatos reutilizáveis e pode marcar conhecimento anterior ativo para substituição, preservando a fonte e as limitações declaradas.
 
@@ -115,11 +118,15 @@ Somente uma entrega `APPROVED` pode ser incorporada ao aprendizado permanente em
 | Codex | 0.174.0 | configuração nativa | CLI não interativa, ferramentas e Skills nativas | operacional; padrão histórico do broker | Sim |
 | OpenCode | 2.4.3 | configuração nativa | ACP, plugins, Skills e MCP nativos | operacional, prova real anterior aprovada | Sim |
 | Claude Code | 2.1.332 | autenticação nativa Claude Code | `--print`, `stream-json`, retomada e recursos nativos | operacional, prova real com revisão aprovada | Sim |
-| Cline | 3.0.73 | Agnes / `agnes-3.0-flash` | CLI JSON, autoaprovação nativa, ferramentas/plugins/Skills/MCP | prova real aprovada | Condicional |
+| Cline | 3.0.73 | Agnes / `agnes-3.0-flash` | CLI JSON, autoaprovação nativa, ferramentas/plugins/Skills/MCP | revalidação falhou: timeout do hub nativo | Não enquanto não houver nova prova |
 | Goose | 1.61.1 | `custom_agnes` / `agnes-3.0-flash` | CLI `stream-json`, extensões e ferramentas nativas | prova real aprovada após correções | Não |
 | Hermes | 0.23.6 | Agnes / `agnes-3.0-flash` | bridge programático e ferramentas nativas | prova moderada aprovada após correção | Não; experimental |
 
-Codex, OpenCode e Claude Code permanecem candidatos automáticos. Cline é uma alternativa automática condicional: só entra no catálogo elegível quando está configurado, operacional, habilitado, autorizado nas configurações e possui ao menos uma missão concluída e aprovada; a adequação ao trabalho continua sendo decidida por Agnes. Goose e Hermes permanecem fora da seleção automática. O padrão quando Agnes não pode justificar uma escolha continua sendo Codex.
+Codex, OpenCode e Claude Code permanecem candidatos automáticos. Cline permanece fora do catálogo
+elegível enquanto a prova funcional não for aprovada; quando voltar a responder, a regra existente
+continua exigindo configuração, operação, habilitação, autorização e missão concluída/aprovada.
+Goose e Hermes permanecem fora da seleção automática. O padrão quando Agnes não pode justificar uma
+escolha continua sendo Codex.
 
 Na tela **Configurações → Executores** é possível ver instalação, caminho do executável/runtime, versão, provedor, modelo e autenticação informada pelo adaptador; salvar o caminho local, testar, habilitar/desabilitar e permitir/impedir seleção automática. O caminho é validado como arquivo existente ou comando no `PATH` e é salvo no SQLite; credenciais não são copiadas entre executores.
 
@@ -139,9 +146,17 @@ O trabalho normal fica no projeto `D:\nucleo-worktrees\UI-001` e no catálogo pr
 
 ## Estado real e próximos limites
 
-Comprovado: conversação Agnes, memória, voz local/Edge TTS, avaliação, correção, aprendizado aprovado, seleção entre Codex/OpenCode/Claude Code/Cline e provas reais dos seis adaptadores presentes. A telemetria econômica foi validada com artefato acessível pelo próprio MELO ONE. O ciclo de autorização pendente, aprovação, retomada e recusa foi validado em testes sem instalar recursos; a suíte local está em 127/127.
+Comprovado: conversação Agnes, memória, voz local/Edge TTS, avaliação, correção, aprendizado aprovado,
+telemetria, autorizações, persistência e provas reais pela interface de Codex, OpenCode, Claude Code,
+Goose e Hermes. Cline está detectado/configurado, mas a prova atual falhou no hub nativo e por isso
+não é declarado operacional. A suíte local e a build da interface são reexecutadas para a release.
 
-Experimental ou limitado: Cline só é automático sob as condições de evidência descritas acima; Hermes funciona em provas curta/moderada, mas não demonstrou administração confiável de missões longas; Goose só deve ser usado manualmente após a prova Agnes; custos não informados pelos provedores permanecem desconhecidos. Execuções externas criadas fora do `MissionBroker` não são importadas retroativamente e não contam como missões registradas.
+Experimental ou limitado: o hub nativo do Cline responde a comandos leves, mas excede 30 segundos ao
+criar uma sessão nesta máquina; `cline doctor fix` não encontrou nem encerrou processos/locks stale e
+não resolveu o timeout. Hermes funciona em provas curta/moderada, mas não demonstrou administração
+confiável de missões longas; Goose só deve ser usado manualmente após a prova Agnes; custos não
+informados pelos provedores permanecem desconhecidos. Execuções externas criadas fora do
+`MissionBroker` não são importadas retroativamente e não contam como missões registradas.
 
 Aquisição controlada: o mecanismo mínimo foi integrado ao Mission Broker e à mesma SQLite, sem transportar o `GovernanceKernel` antigo. Uma solicitação registra recurso, motivo, origem HTTPS, licença, custo, permissões, efeitos, operação e comandos previstos; a autorização fica vinculada ao fingerprint dessa operação. O estado `WAITING_AUTHORIZATION` bloqueia a missão até decisão explícita. Aprovar retoma o mesmo executor com o escopo autorizado; recusar encerra a tentativa sem instalar. O broker não executa comandos arbitrários nem altera permissões globais.
 

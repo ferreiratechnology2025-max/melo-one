@@ -37,6 +37,10 @@ instaladores e dependências locais são excluídos pelo `.gitignore`.
   registra e controla o ciclo da missão.
 - O executor relata eventos e artefatos; a declaração de sucesso não aprova a
   entrega por si só.
+- O botão de teste separa detecção, configuração, autenticação e validação
+  operacional. A validação executa uma prova curta pelo adaptador e Mission
+  Broker, exige artefato e resposta verificáveis, persiste o fingerprint da
+  configuração testada e não incorpora a prova ao aprendizado.
 - Correções permanecem limitadas a ciclos controlados e não há fallback
   silencioso entre provedores.
 - Ferramentas, plugins e Skills são os mecanismos nativos do executor; o
@@ -56,6 +60,11 @@ e os demais CLIs são descobertos quando instalados pelo proprietário.
 Faster-Whisper e Microsoft Edge TTS permanecem recursos opcionais da voz;
 conversa textual continua disponível quando voz ou rede não estiverem
 disponíveis.
+
+O processo instalado não depende de Python, Node.js, `D:\especialidades`, `D:`
+ou do Ferreira Remote MCP. Esses recursos só podem ser usados no desenvolvimento
+ou como integrações opcionais; o backend e a interface são distribuídos no
+instalador, e os dados do usuário ficam fora dele.
 
 O Ferreira Remote MCP é uma integração opcional da instalação do proprietário.
 O produto não depende de túnel público nem expõe a porta local diretamente à

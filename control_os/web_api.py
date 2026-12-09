@@ -227,7 +227,14 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 executor = str(payload.get("executor", "")).strip()
                 if not executor:
                     raise RequestError("informe o executor")
-                self._json({"result": self.jarvis.broker.test_executor(executor)})
+                if payload.get("confirm_cost") is not True:
+                    raise RequestError("o teste real pode consumir tokens do provedor; confirme antes de continuar", 409)
+                result = self.jarvis.broker.start_executor_test(executor)
+                self._json({
+                    "result": result,
+                    "executors": self.jarvis.broker.available_executors(),
+                    "default": self.jarvis.broker.default_executor(),
+                })
                 return
             if parts == ["api", "cognitive", "messages"]:
                 if not self.jarvis.cognitive:

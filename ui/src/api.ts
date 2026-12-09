@@ -173,16 +173,51 @@ export type ExecutorInfo = {
   id: string;
   name: string;
   available: boolean;
+  detected?: boolean;
   description: string;
   model?: string | null;
   version?: string | null;
   configured?: boolean;
+  authenticated?: boolean | null;
+  operational?: boolean;
+  validation_status?: "not_tested" | "running" | "passed" | "failed" | "stale" | "legacy" | string;
+  last_validation?: ExecutorValidation | null;
   configuration?: string;
   provider?: string | null;
   auth_method?: string | null;
   command?: string | null;
   enabled?: boolean;
   automatic_allowed?: boolean;
+};
+
+export type ExecutorValidation = {
+  id: string;
+  test_id?: string;
+  status: "running" | "passed" | "failed" | string;
+  phase?: "preflight" | "executing" | "completed" | "failed" | string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  progress?: string[];
+  checks?: Record<string, string>;
+  configuration?: Record<string, unknown>;
+  configuration_fingerprint?: string;
+  warning?: string;
+  ok: boolean;
+  error?: string | null;
+  guidance?: string | null;
+  observed_provider?: string | null;
+  observed_model?: string | null;
+  evidence?: {
+    execution_status?: string;
+    return_code?: number | null;
+    artifact_verified?: boolean;
+    response_verified?: boolean;
+    event_count?: number | null;
+    duration_seconds?: number;
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    cost_status?: string;
+  };
 };
 
 export type ExecutorConfig = {
@@ -212,10 +247,10 @@ export const api = {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ executor, ...changes }),
   }),
-  testExecutor: (executor: string) => request<{ result: { id: string; ok: boolean; version?: string | null; provider?: string | null; model?: string | null; configuration?: string; error?: string } }>("/api/executors/test", {
+  testExecutor: (executor: string) => request<{ result: ExecutorValidation; executors: ExecutorInfo[]; default: string }>("/api/executors/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ executor }),
+    body: JSON.stringify({ executor, confirm_cost: true }),
   }),
   getMission: (missionId: string) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}`),
   getArtifacts: (missionId: string) => request<{ artifacts: Artifact[] }>(`/api/missions/${encodeURIComponent(missionId)}/artifacts`),

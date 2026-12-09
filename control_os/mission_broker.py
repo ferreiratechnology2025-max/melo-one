@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +36,10 @@ EXECUTOR_CONFIG_ATTRIBUTES = {
     "cline": ("cline_provider", "cline_model"),
     "goose": ("goose_provider", "goose_model"),
 }
+EXECUTOR_IDS = frozenset({"codex", "opencode", "claude_code", "cline", "goose", "hermes"})
+EXECUTOR_TEST_MARKER = "MELO_EXECUTOR_PROBE_OK"
+EXECUTOR_TEST_FILE = "melo_executor_probe.txt"
+EXECUTOR_TEST_WARNING = "A prova executa uma chamada real e pode consumir tokens do provedor."
 EXECUTOR_CAPABILITIES = {
     "codex": ("desenvolvimento geral", "edição e testes locais", "missões de implementação"),
     "opencode": ("desenvolvimento", "Skills, plugins e MCP nativos", "integrações técnicas"),
@@ -97,6 +102,7 @@ class MissionBroker:
         self._command_version_cache: dict[str, str | None] = {}
         self._lock = threading.RLock()
         self._workers: dict[str, threading.Thread] = {}
+        self._executor_test_workers: dict[str, threading.Thread] = {}
         self.quality_evaluator: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None
         self.failure_diagnoser: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +411,7 @@ class MissionBroker:
                 "provider": self.goose_provider or goose.get("provider"),
                 "auth_method": "configuração nativa",
                 "command": self.goose_path,
+                "operational": self._goose_operational(),
                 "enabled": self._executor_enabled("goose"),
                 "automatic_allowed": self._executor_automatic_allowed("goose"),
             },
@@ -420,10 +427,39 @@ class MissionBroker:
                 "provider": hermes.get("provider"),
                 "auth_method": "configuração nativa",
                 "command": hermes.get("python_path"),
+                "operational": bool(hermes.get("operational")),
                 "enabled": self._executor_enabled("hermes"),
                 "automatic_allowed": self._executor_automatic_allowed("hermes"),
             },
         )
+        detected = {
+            "codex": self._command_available(self.codex_path),
+            "opencode": self._command_available(self.opencode_path),
+            "claude_code": self._command_available(self.claude_path),
+            "cline": self._command_available(self.cline_path),
+            "goose": self._command_available(self.goose_path),
+            "hermes": bool(hermes.get("python_path") and hermes.get("source_path")),
+        }
+        authenticated = {
+            "codex": None,
+            "opencode": None,
+            "claude_code": bool(claude.get("authenticated")),
+            "cline": bool(cline.get("configured")),
+            "goose": bool(goose.get("configured")),
+            "hermes": None,
+        }
+        for item in known:
+            item["detected"] = detected[item["id"]]
+            item["authenticated"] = authenticated[item["id"]]
+            validation, validation_status = self._executor_validation_for_card(item)
+            item["last_validation"] = validation
+            item["validation_status"] = validation_status
+            if validation is not None:
+                item["operational"] = validation_status == "passed"
+            elif item["id"] not in {"cline", "goose", "hermes"}:
+                item["operational"] = False
+            else:
+                item["operational"] = bool(item.get("operational", False))
         return list(known)
 
     def default_executor(self) -> str:
@@ -467,7 +503,7 @@ class MissionBroker:
                 "name": card["name"],
                 "available": bool(card["available"]),
                 "configured": bool(card["configured"]),
-                "operational": bool(card.get("operational", card["available"])),
+                "operational": bool(card.get("operational", False)),
                 "enabled": bool(card.get("enabled", True)),
                 "model": card.get("model"),
                 "version": card.get("version"),
@@ -556,7 +592,7 @@ class MissionBroker:
         enabled: bool | None = None,
         automatic_allowed: bool | None = None,
     ) -> dict[str, Any]:
-        if executor not in {"codex", "opencode", "claude_code", "cline", "goose", "hermes"}:
+        if executor not in EXECUTOR_IDS:
             raise ValueError(f"executor desconhecido: {executor}")
         if (provider is not None or model is not None) and executor not in EXECUTOR_CONFIG_ATTRIBUTES:
             raise ValueError("este executor mantém provedor e modelo na configuração nativa")
@@ -615,24 +651,234 @@ class MissionBroker:
                     (f"executor:{executor}:{name}", "true" if value else "false"),
                 )
             self.connection.commit()
+        if path is not None or provider is not None or model is not None:
+            self._set_executor_operational(executor, False)
         return {"executors": self.available_executors(), "default": self.default_executor()}
 
-    def test_executor(self, executor: str) -> dict[str, Any]:
-        self._validate_executor(executor)
+    def _prepare_executor_test(self, executor: str) -> dict[str, Any]:
+        if executor not in EXECUTOR_IDS:
+            raise ValueError(f"executor desconhecido: {executor}")
         card = next(item for item in self.available_executors() if item["id"] == executor)
-        if executor == "hermes":
-            info = self._hermes_info()
-            return {"id": executor, "ok": bool(info.get("configured") and info.get("python_path")), "version": info.get("version"), "provider": info.get("provider"), "model": info.get("model"), "configuration": card["configuration"]}
-        if executor == "cline":
-            info = self._cline_info()
-            return {"id": executor, "ok": bool(info.get("configured") and self._command_available(self.cline_path)), "version": info.get("version"), "provider": self.cline_provider or info.get("provider"), "model": self.cline_model or info.get("model"), "configuration": card["configuration"]}
-        command = {"codex": self.codex_path, "opencode": self.opencode_path, "claude_code": self.claude_path, "goose": self.goose_path}[executor]
+        configuration = self._executor_configuration_snapshot(card)
+        record: dict[str, Any] = {
+            "id": executor,
+            "test_id": f"executor_validation_{uuid.uuid4().hex[:16]}",
+            "status": "running",
+            "phase": "preflight",
+            "started_at": self._now(),
+            "completed_at": None,
+            "progress": [],
+            "checks": {
+                "detection": "pending",
+                "configuration": "pending",
+                "authentication": "pending",
+                "execution": "pending",
+                "verification": "pending",
+            },
+            "configuration": configuration,
+            "configuration_fingerprint": configuration["fingerprint"],
+            "warning": EXECUTOR_TEST_WARNING,
+            "ok": False,
+            "error": None,
+            "guidance": None,
+        }
+
+        def fail(phase: str, error: str, guidance: str) -> dict[str, Any]:
+            record["status"] = "failed"
+            record["phase"] = phase
+            record["completed_at"] = self._now()
+            record["checks"][phase] = "failed"
+            record["error"] = error
+            record["guidance"] = guidance
+            self._save_executor_validation(record)
+            self._set_executor_operational(executor, False)
+            return record
+
+        if not card.get("detected"):
+            return fail(
+                "detection",
+                "O executável/runtime não foi detectado.",
+                "Instale o executor pelo mecanismo oficial ou salve um caminho válido no cartão e repita o teste.",
+            )
+        record["checks"]["detection"] = "passed"
+        record["progress"].append("detection")
+        if not card.get("configured"):
+            return fail(
+                "configuration",
+                "O executor foi detectado, mas sua configuração não está completa.",
+                "Configure o provedor/modelo e os parâmetros exigidos pelo executor no mecanismo oficial.",
+            )
+        record["checks"]["configuration"] = "passed"
+        record["progress"].append("configuration")
+        if card.get("authenticated") is False:
+            return fail(
+                "authentication",
+                "O executor foi configurado, mas não está autenticado.",
+                "Faça login ou atualize a credencial pelo mecanismo oficial do executor; o MELO ONE não copia credenciais.",
+            )
+        record["checks"]["authentication"] = "not_observed" if card.get("authenticated") is None else "passed"
+        record["progress"].append("authentication")
+        self._set_executor_operational(executor, False)
+        self._save_executor_validation(record)
+        return record
+
+    def _discard_executor_test_mission(self, mission_id: str) -> None:
+        with self._lock:
+            self.connection.execute("DELETE FROM capability_requests WHERE mission_id=?", (mission_id,))
+            self.connection.execute("DELETE FROM cognitive_messages WHERE mission_id=?", (mission_id,))
+            self.connection.execute("DELETE FROM missions WHERE mission_id=?", (mission_id,))
+            self.connection.commit()
+
+    @staticmethod
+    def _safe_validation_error(value: Any) -> str:
+        text = str(value or "").strip()
+        text = re.sub(r"(?i)(authorization\s*:\s*bearer\s+|(?:api[_ -]?key|token|secret|password|senha)\s*[:=]\s*)\S+", r"\1[REDACTED]", text)
+        text = re.sub(r"\b(?:sk|cpk)[-_][A-Za-z0-9_-]{8,}\b", "[REDACTED]", text, flags=re.IGNORECASE)
+        return text[:2_000]
+
+    def _execute_executor_test(self, executor: str, record: dict[str, Any]) -> dict[str, Any]:
+        started_monotonic = time.monotonic()
+        record["phase"] = "executing"
+        record["checks"]["execution"] = "running"
+        self._save_executor_validation(record)
+        temporary_root = Path(tempfile.mkdtemp(prefix="melo-executor-test-"))
+        mission_id: str | None = None
         try:
-            result = subprocess.run([str(command), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=os.environ.copy(), check=False)
-            output = (result.stdout or result.stderr).strip().splitlines()
-            return {"id": executor, "ok": result.returncode == 0, "version": output[0] if output else card.get("version"), "provider": card.get("provider"), "model": card.get("model"), "configuration": card["configuration"]}
-        except (OSError, subprocess.SubprocessError) as exc:
-            return {"id": executor, "ok": False, "error": f"{type(exc).__name__}: {exc}", "configuration": card["configuration"]}
+            mission = self.submit(
+                (
+                    f"Execute uma prova funcional curta e controlada. No workspace atual, crie exatamente o arquivo "
+                    f"{EXECUTOR_TEST_FILE} contendo exatamente {EXECUTOR_TEST_MARKER}. Leia o arquivo para confirmar "
+                    "que ele existe e responda incluindo exatamente esse marcador. Não use internet, não leia "
+                    "credenciais, não modifique arquivos fora do workspace e não crie outros artefatos."
+                ),
+                workspace=temporary_root / "workspace",
+                executor=executor,
+                selection_mode="validation",
+                selection_reason="Prova funcional solicitada pelo proprietário.",
+                preflight={
+                    "complexity": "light",
+                    "purpose": "confirmar execução real do adaptador",
+                    "acceptance_criteria": [
+                        {"id": "probe_file", "criterion": f"{EXECUTOR_TEST_FILE} contém {EXECUTOR_TEST_MARKER}"},
+                        {"id": "probe_response", "criterion": "a resposta final repete o marcador"},
+                    ],
+                    "resources": [],
+                    "knowledge": [],
+                    "risks": ["a chamada real pode consumir tokens do provedor"],
+                },
+            )
+            mission_id = mission["mission_id"]
+            run_result = self.run(mission_id)
+            workspace = Path(mission["workspace"]).resolve()
+            probe_path = workspace / EXECUTOR_TEST_FILE
+            artifact_verified = False
+            try:
+                artifact_verified = probe_path.read_text(encoding="utf-8").strip() == EXECUTOR_TEST_MARKER
+            except (OSError, UnicodeError):
+                artifact_verified = False
+            response_verified = False
+            final_path_value = run_result.get("final_message")
+            if final_path_value:
+                final_path = Path(str(final_path_value)).resolve()
+                try:
+                    final_path.relative_to(temporary_root.resolve())
+                    response_verified = EXECUTOR_TEST_MARKER in final_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError, ValueError):
+                    response_verified = False
+            result_payload = run_result.get("result") if isinstance(run_result.get("result"), dict) else {}
+            telemetry = result_payload.get("telemetry") if isinstance(result_payload.get("telemetry"), dict) else {}
+            execution_ok = run_result.get("status") == "COMPLETED"
+            passed = bool(execution_ok and artifact_verified and response_verified)
+            record["checks"]["execution"] = "passed" if execution_ok else "failed"
+            record["checks"]["verification"] = "passed" if artifact_verified and response_verified else "failed"
+            record["progress"].extend(["execution", "verification"])
+            if passed:
+                error = None
+                guidance = None
+            elif not execution_ok:
+                error = self._safe_validation_error(run_result.get("error") or "O executor não concluiu a execução funcional.")
+                guidance = "Confirme a autenticação, o provedor/modelo e os logs nativos do executor; depois repita o teste."
+                if "session.create timed out" in error.casefold():
+                    guidance = "O hub nativo do Cline expirou ao criar a sessão. Execute `cline doctor fix`, confirme o login no Cline e repita o teste."
+            else:
+                error = "A execução terminou, mas a resposta ou o arquivo de verificação não foi confirmado."
+                guidance = "Verifique se o executor consegue escrever e ler no workspace autorizado e repita o teste."
+            record.update({
+                "status": "passed" if passed else "failed",
+                "phase": "completed" if passed else "failed",
+                "completed_at": self._now(),
+                "ok": passed,
+                "error": error,
+                "guidance": guidance,
+                "observed_provider": result_payload.get("provider"),
+                "observed_model": result_payload.get("model"),
+                "evidence": {
+                    "execution_status": run_result.get("status"),
+                    "return_code": run_result.get("return_code"),
+                    "artifact_verified": artifact_verified,
+                    "response_verified": response_verified,
+                    "event_count": result_payload.get("event_count"),
+                    "duration_seconds": telemetry.get("duration_seconds") or round(time.monotonic() - started_monotonic, 2),
+                    "input_tokens": telemetry.get("input_tokens"),
+                    "output_tokens": telemetry.get("output_tokens"),
+                    "cost_status": telemetry.get("cost_status", "unknown"),
+                },
+            })
+            self._set_executor_operational(executor, passed)
+            self._save_executor_validation(record)
+            return record
+        except Exception as exc:
+            record["checks"]["execution"] = "failed"
+            record["phase"] = "failed"
+            record["status"] = "failed"
+            record["completed_at"] = self._now()
+            record["error"] = self._safe_validation_error(f"{type(exc).__name__}: {exc}")
+            record["guidance"] = "Revise a configuração e a autenticação do executor; se o problema persistir, consulte a mensagem nativa exibida pelo adaptador."
+            record["evidence"] = {"execution_status": "exception", "duration_seconds": round(time.monotonic() - started_monotonic, 2)}
+            self._set_executor_operational(executor, False)
+            self._save_executor_validation(record)
+            return record
+        finally:
+            if mission_id:
+                try:
+                    self._discard_executor_test_mission(mission_id)
+                except Exception:
+                    pass
+            shutil.rmtree(temporary_root, ignore_errors=True)
+
+    def test_executor(self, executor: str) -> dict[str, Any]:
+        """Run a short real probe through the same broker adapters as a mission."""
+        with self._lock:
+            worker = self._executor_test_workers.get(executor)
+            if worker and worker.is_alive():
+                return self._load_executor_validation(executor) or {"id": executor, "status": "running", "ok": False}
+        record = self._prepare_executor_test(executor)
+        return record if record["status"] != "running" else self._execute_executor_test(executor, record)
+
+    def start_executor_test(self, executor: str) -> dict[str, Any]:
+        with self._lock:
+            worker = self._executor_test_workers.get(executor)
+            if worker and worker.is_alive():
+                return self._load_executor_validation(executor) or {"id": executor, "status": "running", "ok": False}
+            record = self._prepare_executor_test(executor)
+            if record["status"] != "running":
+                return record
+            worker = threading.Thread(
+                target=self._finish_executor_test,
+                args=(executor, record),
+                name=f"melo-executor-test-{executor}",
+                daemon=True,
+            )
+            self._executor_test_workers[executor] = worker
+            worker.start()
+            return record
+
+    def _finish_executor_test(self, executor: str, record: dict[str, Any]) -> None:
+        try:
+            self._execute_executor_test(executor, record)
+        finally:
+            with self._lock:
+                self._executor_test_workers.pop(executor, None)
 
     def set_default_executor(self, executor: str) -> str:
         self._validate_executor(executor, require_available=True)
@@ -746,6 +992,64 @@ class MissionBroker:
 
     def _executor_automatic_allowed(self, executor: str) -> bool:
         return self._executor_setting_bool(f"executor:{executor}:automatic_allowed", executor in AUTOMATIC_EXECUTORS)
+
+    def _load_executor_validation(self, executor: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT setting_value FROM executor_settings WHERE setting_key=?",
+                (f"executor:{executor}:last_validation",),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(str(row["setting_value"]))
+        except (TypeError, json.JSONDecodeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _save_executor_validation(self, record: dict[str, Any]) -> None:
+        executor = str(record["id"])
+        with self._lock:
+            self.connection.execute(
+                "INSERT INTO executor_settings(setting_key, setting_value) VALUES (?, ?) "
+                "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value",
+                (f"executor:{executor}:last_validation", json.dumps(record, ensure_ascii=False)),
+            )
+            self.connection.commit()
+
+    @staticmethod
+    def _executor_configuration_snapshot(card: dict[str, Any]) -> dict[str, Any]:
+        snapshot = {
+            "id": card.get("id"),
+            "command": card.get("command"),
+            "version": card.get("version"),
+            "provider": card.get("provider"),
+            "model": card.get("model"),
+            "detected": bool(card.get("detected")),
+            "configured": bool(card.get("configured")),
+            "authenticated": card.get("authenticated"),
+        }
+        snapshot["fingerprint"] = hashlib.sha256(
+            json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return snapshot
+
+    def _executor_validation_for_card(self, card: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        validation = self._load_executor_validation(str(card["id"]))
+        if validation is None:
+            return None, "legacy" if card.get("operational") else "not_tested"
+        status = str(validation.get("status") or "failed")
+        if validation.get("configuration_fingerprint") != self._executor_configuration_snapshot(card)["fingerprint"]:
+            return validation, "stale"
+        return validation, status if status in {"running", "passed", "failed"} else "failed"
+
+    def _set_executor_operational(self, executor: str, value: bool) -> None:
+        if executor == "cline":
+            self._set_cline_operational(value)
+        elif executor == "goose":
+            self._set_goose_operational(value)
+        elif executor == "hermes":
+            self._set_hermes_validated(value)
 
     def _claude_info(self) -> dict[str, Any]:
         if self._claude_info_cache is not None:
@@ -2363,6 +2667,7 @@ class MissionBroker:
         workspace = Path(mission["workspace"])
         workspace.mkdir(parents=True, exist_ok=True)
         run_dir = workspace.parent
+        started_monotonic = time.monotonic()
         prompt_path = run_dir / "mission_prompt.txt"
         final_path = run_dir / "codex_final_message.md"
         allowed_dirs = [Path(item).resolve() for item in (additional_dirs or [])]
@@ -2867,6 +3172,8 @@ class MissionBroker:
             failed_completion = bool(completed.get("error") or completed.get("is_error")) or str(completed.get("status", "")).casefold() in {"error", "failed"}
             status = "COMPLETED" if return_code == 0 and completion_type == "run_result" and not failed_completion and bool(final_message) and bool(delivered_artifacts) else "FAILED"
             error = None if status == "COMPLETED" else "Cline terminou sem entregar artefato novo e resposta final verificável"
+            if error and executor.stderr_lines:
+                error = f"{error}. Causa nativa: {self._safe_validation_error(chr(10).join(executor.stderr_lines))}"
             result = {
                 "mission_id": mission_id,
                 "status": status,
