@@ -27,6 +27,7 @@ import {
   CircleHelp,
   Clock3,
   Code2,
+  Download,
   FileBox,
   FolderOpen,
   History,
@@ -74,6 +75,9 @@ const statusLabels: Record<string, string> = {
   EVALUATING: "Avaliando",
   CORRECTING: "Aperfeiçoando",
   WAITING_AUTHORIZATION: "Aguardando autorização",
+  CANCEL_REQUESTED: "Cancelamento solicitado",
+  CANCELLED: "Cancelada",
+  RECOVERY_REQUIRED: "Recuperação necessária",
   COMPLETED: "Entregue",
   FAILED: "Falhou",
   NOT_APPROVED: "Não aprovado",
@@ -88,6 +92,11 @@ function formatTime(value: string | null): string {
   return new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(new Date(value));
 }
 
+function formatEventTime(value: string | null | undefined): string {
+  if (!value) return "—";
+  return new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(value));
+}
+
 function formatDuration(mission: Mission | null): string {
   if (!mission?.started_at) return "Aguardando início";
   const end = mission.ended_at ? new Date(mission.ended_at).getTime() : Date.now();
@@ -100,14 +109,100 @@ function executorLabel(executor: string | null | undefined): string {
   return executor === "opencode" ? "OpenCode" : executor === "claude_code" ? "Claude Code" : executor === "goose" ? "Goose" : executor === "hermes" ? "Hermes" : executor === "codex" ? "Codex" : executor ?? "—";
 }
 
+function activityLabel(mission: Mission | null): string {
+  if (!mission?.activity_state) return "—";
+  return mission.activity_state === "ACTIVE" ? "Ativa" : mission.activity_state === "WAITING" ? "Aguardando evento" : mission.activity_state === "STALLED" ? "Impedida" : mission.activity_state === "FINISHED" ? "Finalizada" : mission.activity_state === "QUEUED" ? "Aguardando despacho" : mission.activity_state;
+}
+
+function nativeIdentity(mission: Mission | null): string {
+  if (!mission) return "—";
+  const values = [mission.native_provider, mission.native_model, mission.native_version].filter(Boolean);
+  return values.length ? values.join(" · ") : "não informada";
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${(size / (1024 * 1024)).toFixed(size >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
+}
+
+function formatArtifactDuration(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return `${value.toFixed(value % 1 === 0 ? 0 : 1)} s`;
+}
+
+function artifactFacts(artifact: Artifact): string[] {
+  const metadata = artifact.metadata ?? {};
+  const facts = [artifact.mime, formatBytes(artifact.size)];
+  if (metadata.resolution) facts.push(String(metadata.resolution));
+  const duration = formatArtifactDuration(metadata.duration_seconds);
+  if (duration) facts.push(duration);
+  if (metadata.codec) facts.push(`vídeo ${metadata.codec}`);
+  if (metadata.audio_codec) facts.push(`áudio ${metadata.audio_codec}`);
+  if (metadata.fps) facts.push(`${metadata.fps} fps`);
+  return facts;
+}
+
+function artifactName(artifact: Artifact): string {
+  return artifact.download_name ?? artifact.path.split("/").pop() ?? "artefato";
+}
+
+async function exportArtifact(missionId: string, artifact: Artifact): Promise<void> {
+  const response = await fetch(artifactUrl(missionId, artifact.path));
+  if (!response.ok) throw new Error("não foi possível ler o artefato no workspace autorizado");
+  const blob = await response.blob();
+  const suggestedName = artifactName(artifact);
+  if (window.meloDesktop) {
+    const result = await window.meloDesktop.saveFile({
+      suggestedName,
+      mime: artifact.mime,
+      bytes: new Uint8Array(await blob.arrayBuffer()),
+    });
+    if (result.canceled) throw new DOMException("exportação cancelada", "AbortError");
+    return;
+  }
+  const savePicker = (window as Window & {
+    showSaveFilePicker?: (options?: {
+      suggestedName?: string;
+      types?: Array<{ description: string; accept: Record<string, string[]> }>;
+    }) => Promise<{ createWritable: () => Promise<{ write: (value: Blob) => Promise<void>; close: () => Promise<void> }> }>;
+  }).showSaveFilePicker;
+  if (savePicker) {
+    const handle = await savePicker({
+      suggestedName,
+      types: [{ description: artifact.mime, accept: { [artifact.mime]: [`.${suggestedName.split(".").pop() ?? "bin"}`] } }],
+    });
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = suggestedName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 function missionSummary(mission: Mission): string {
   if (mission.quality_status === "REJECTED") return `Entrega não aprovada${mission.quality_reason ? `: ${mission.quality_reason}` : ". Correção encaminhada ao executor."}`;
   if (mission.status === "COMPLETED") return "Entrega concluída. Os artefatos produzidos estão disponíveis ao lado.";
   if (mission.status === "EVALUATING") return "A entrega está sendo avaliada com evidências reais.";
   if (mission.status === "CORRECTING") return "A entrega está sendo aperfeiçoada com base na avaliação.";
   if (mission.status === "WAITING_AUTHORIZATION") return "Identifiquei um recurso necessário. A missão aguarda sua autorização explícita antes de qualquer aquisição.";
+  if (mission.status === "CANCEL_REQUESTED") return "O cancelamento foi solicitado e o broker aguarda a confirmação do executor nativo.";
+  if (mission.status === "CANCELLED") return "Missão cancelada. Artefatos e eventos já registrados foram preservados.";
+  if (mission.status === "RECOVERY_REQUIRED") return "A execução foi interrompida sem estado nativo confirmado. Escolha uma retomada ou nova tentativa explícita.";
   if (mission.status === "FAILED") return `A execução terminou com falha${mission.error ? `: ${mission.error}` : ". Consulte os detalhes técnicos."}`;
-  if (mission.status === "RUNNING") return `O ${executorLabel(mission.executor)} está executando a missão. O estado real será atualizado nesta conversa.`;
+  if (mission.status === "RUNNING") {
+    const lastActivity = mission.last_activity_at ? ` Última atividade registrada às ${formatEventTime(mission.last_activity_at)}.` : "";
+    if (mission.activity_state === "WAITING") return `O ${executorLabel(mission.executor)} não emitiu evento nativo recentemente; a execução continua dentro do limite de inatividade.${lastActivity}`;
+    if (mission.activity_state === "STALLED") return `A execução do ${executorLabel(mission.executor)} está impedida por ausência prolongada de atividade.${lastActivity}`;
+    return `O ${executorLabel(mission.executor)} está ativo. O estado real será atualizado nesta conversa.${lastActivity}`;
+  }
   return "Pedido recebido. O executor local será iniciado em seguida.";
 }
 
@@ -116,6 +211,9 @@ function missionTitle(mission: Mission | null): string {
   if (mission.status === "COMPLETED") return "Entrega concluída";
   if (mission.quality_status === "REJECTED") return "Entrega em aperfeiçoamento";
   if (mission.status === "WAITING_AUTHORIZATION") return "Aguardando autorização";
+  if (mission.status === "CANCEL_REQUESTED") return "Cancelamento em confirmação";
+  if (mission.status === "CANCELLED") return "Missão cancelada";
+  if (mission.status === "RECOVERY_REQUIRED") return "Recuperação necessária";
   if (mission.status === "FAILED") return "Impedimento identificado";
   return "Pedido em andamento";
 }
@@ -125,6 +223,9 @@ function conversationLabel(mission: Mission | null): string {
   if (mission.status === "COMPLETED") return "Entrega concluída";
   if (mission.quality_status === "REJECTED") return "Correção necessária";
   if (mission.status === "WAITING_AUTHORIZATION") return "Aguardando autorização";
+  if (mission.status === "CANCEL_REQUESTED") return "Cancelamento solicitado";
+  if (mission.status === "CANCELLED") return "Missão cancelada";
+  if (mission.status === "RECOVERY_REQUIRED") return "Recuperação necessária";
   return "Acompanhamento ao vivo";
 }
 
@@ -565,7 +666,7 @@ function StatusPill({ status, qualityStatus }: { status: string; qualityStatus?:
 }
 
 function Sidebar({ missions, selectedId, view, onNew, onSelect, onView }: { missions: Mission[]; selectedId: string | null; view: View; onNew: () => void; onSelect: (id: string) => void; onView: (view: View) => void }) {
-  const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING"].includes(mission.status));
+  const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING", "CANCEL_REQUESTED"].includes(mission.status));
   const completed = missions.filter((mission) => mission.status === "COMPLETED");
   return (
     <aside className="sidebar">
@@ -612,22 +713,22 @@ function MissionHeader({ mission, cognitive, executors, lastProvider, theme, mis
   );
 }
 
-function MissionTrack({ mission, artifacts, onOpenFolder }: { mission: Mission | null; artifacts: Artifact[]; onOpenFolder: () => void }) {
+function MissionTrack({ mission, artifacts, onOpenFolder, onCancel, onRecover }: { mission: Mission | null; artifacts: Artifact[]; onOpenFolder: () => void; onCancel: () => void; onRecover: () => void }) {
   const current = mission?.status;
   const steps = [
     { key: "request", label: "Pedido", meta: mission ? "recebido" : "aguardando" },
-    { key: "executor", label: executorLabel(mission?.executor) === "—" ? "Executor" : executorLabel(mission?.executor), meta: current === "RUNNING" ? "trabalhando" : current === "CORRECTING" ? "aperfeiçoando" : current === "WAITING_AUTHORIZATION" ? "aguardando autorização" : current === "FAILED" ? "interrompido" : mission ? "acionado" : "aguardando" },
+    { key: "executor", label: executorLabel(mission?.executor) === "—" ? "Executor" : executorLabel(mission?.executor), meta: current === "RUNNING" ? "trabalhando" : current === "CORRECTING" ? "aperfeiçoando" : current === "WAITING_AUTHORIZATION" ? "aguardando autorização" : current === "CANCEL_REQUESTED" ? "confirmando cancelamento" : current === "CANCELLED" ? "cancelado" : current === "RECOVERY_REQUIRED" ? "interrompido" : current === "FAILED" ? "interrompido" : mission ? "acionado" : "aguardando" },
     { key: "verify", label: "Verificação", meta: current === "EVALUATING" ? "avaliando" : current === "COMPLETED" ? "confirmada" : "aguardando resultado" },
     { key: "delivery", label: "Entrega", meta: artifacts.length ? `${artifacts.length} arquivo${artifacts.length === 1 ? "" : "s"}` : "aguardando" },
   ];
-  const activeIndex = current === "RUNNING" || current === "CORRECTING" || current === "WAITING_AUTHORIZATION" ? 1 : current === "EVALUATING" ? 2 : current === "COMPLETED" ? 3 : current === "FAILED" ? 1 : mission ? 0 : -1;
+  const activeIndex = current === "RUNNING" || current === "CORRECTING" || current === "WAITING_AUTHORIZATION" || current === "CANCEL_REQUESTED" ? 1 : current === "EVALUATING" ? 2 : current === "COMPLETED" ? 3 : current === "FAILED" || current === "CANCELLED" || current === "RECOVERY_REQUIRED" ? 1 : mission ? 0 : -1;
   return (
     <aside className="mission-rail">
       <div className="rail-heading"><div><span className="section-kicker">Rastro operacional</span><h2>Traçado da missão</h2></div><Zap size={16} aria-hidden="true" /></div>
       <div className="route" aria-label="Estado da missão">
         {steps.map((step, index) => {
-          const done = current === "COMPLETED" || (current !== "FAILED" && index < activeIndex);
-          const failed = current === "FAILED" && index === 1;
+          const done = current === "COMPLETED" || (current !== "FAILED" && current !== "CANCELLED" && current !== "RECOVERY_REQUIRED" && index < activeIndex);
+          const failed = ["FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(current ?? "") && index === 1;
           return <div className="route-step" key={step.key}><div className={`route-node ${done ? "done" : ""} ${index === activeIndex ? "active" : ""} ${failed ? "failed" : ""}`}>{done ? <Check size={13} aria-hidden="true" /> : <span>{index + 1}</span>}</div><div><strong>{step.label}</strong><small>{step.meta}</small></div></div>;
         })}
       </div>
@@ -635,26 +736,99 @@ function MissionTrack({ mission, artifacts, onOpenFolder }: { mission: Mission |
       <dl className="mission-facts">
          <div><dt>Executor</dt><dd>{executorLabel(mission?.executor)}</dd></div>
         <div><dt>Estado</dt><dd>{mission ? <StatusPill status={mission.status} qualityStatus={mission.quality_status} /> : "—"}</dd></div>
+         <div><dt>Atividade</dt><dd>{activityLabel(mission)}</dd></div>
         <div><dt>Tempo</dt><dd>{formatDuration(mission)}</dd></div>
         <div><dt>PID</dt><dd className="mono">{mission?.process_pid ?? "—"}</dd></div>
+         <div><dt>Identidade nativa</dt><dd>{nativeIdentity(mission)}</dd></div>
       </dl>
+      {mission && ["QUEUED", "RUNNING", "EVALUATING", "CORRECTING", "WAITING_AUTHORIZATION", "CANCEL_REQUESTED"].includes(mission.status) && mission.status !== "CANCEL_REQUESTED" && <button className="details-button mission-action" onClick={onCancel}><Square size={14} aria-hidden="true" />Cancelar missão</button>}
+      {mission?.status === "CANCEL_REQUESTED" && <p className="rail-note">Aguardando confirmação do executor nativo…</p>}
+      {mission?.status === "RECOVERY_REQUIRED" && <button className="details-button mission-action" onClick={onRecover}><RefreshCw size={14} aria-hidden="true" />Recuperar missão</button>}
       {mission?.status === "COMPLETED" && <div className="delivery-card"><div className="delivery-card-head"><FileBox size={16} aria-hidden="true" /><strong>Entrega disponível</strong></div><p>{artifacts.length} artefato{artifacts.length === 1 ? "" : "s"} no workspace autorizado.</p><button onClick={onOpenFolder}><FolderOpen size={14} aria-hidden="true" />Abrir pasta</button></div>}
       {!mission && <div className="rail-empty"><Clock3 size={17} aria-hidden="true" /><p>Envie um pedido para iniciar o primeiro traçado.</p></div>}
     </aside>
   );
 }
 
+function ExportArtifactButton({ mission, artifact }: { mission: Mission; artifact: Artifact }) {
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const exportFile = async () => {
+    setBusy(true);
+    setFeedback("");
+    try {
+      await exportArtifact(mission.mission_id, artifact);
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === "AbortError") {
+        setFeedback("Exportação cancelada.");
+      } else {
+        setFeedback(cause instanceof Error ? cause.message : "Não foi possível exportar o artefato.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <span className="artifact-export-wrap"><button className="details-button artifact-export" onClick={() => void exportFile()} disabled={busy}><Download size={14} aria-hidden="true" />{busy ? "Exportando…" : "Exportar"}</button>{feedback && <small className="artifact-export-feedback">{feedback}</small>}</span>;
+}
+
+function ArtifactPreview({ mission, artifact }: { mission: Mission; artifact: Artifact }) {
+  const source = artifactUrl(mission.mission_id, artifact.path);
+  const [fallbackSource, setFallbackSource] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState(false);
+  const objectUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    objectUrlRef.current = null;
+    setFallbackSource(null);
+    setPreviewError(false);
+    return () => {
+      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    };
+  }, [source]);
+  const recoverMedia = async () => {
+    if (fallbackSource) {
+      setPreviewError(true);
+      return;
+    }
+    try {
+      const response = await fetch(source, { cache: "no-store" });
+      if (!response.ok) throw new Error("mídia indisponível");
+      const objectUrl = URL.createObjectURL(await response.blob());
+      objectUrlRef.current = objectUrl;
+      setFallbackSource(objectUrl);
+    } catch {
+      setPreviewError(true);
+    }
+  };
+  if (!artifact.previewable) return null;
+  if (previewError) return <p className="artifact-export-feedback">Não foi possível abrir a mídia.</p>;
+  const mediaSource = fallbackSource ?? source;
+  if (artifact.mime.startsWith("video/")) return <video className="artifact-preview-media" controls preload="metadata" src={mediaSource} onError={() => void recoverMedia()}>Seu navegador não consegue reproduzir este vídeo.</video>;
+  if (artifact.mime.startsWith("audio/")) return <audio className="artifact-preview-audio" controls preload="metadata" src={mediaSource} onError={() => void recoverMedia()}>Seu navegador não consegue reproduzir este áudio.</audio>;
+  if (artifact.mime.startsWith("image/")) return <img className="artifact-preview-image" src={source} alt={artifactName(artifact)} />;
+  if (artifact.mime === "application/pdf") return <iframe className="artifact-preview-document" src={source} title={artifactName(artifact)} />;
+  return null;
+}
+
+function PrimaryArtifactDelivery({ mission, artifacts }: { mission: Mission; artifacts: Artifact[] }) {
+  const primary = artifacts.filter((artifact) => artifact.is_primary);
+  const supportingCount = artifacts.length - primary.length;
+  if (!primary.length) return <div className="empty-delivery primary-empty"><FileBox size={22} aria-hidden="true" /><p>O executor ainda não declarou um artefato final para apresentação direta. Os arquivos permanecem disponíveis nos detalhes técnicos.</p></div>;
+  return <div className="primary-artifacts">{primary.map((artifact) => <article className="primary-artifact" key={artifact.path}><div className="primary-artifact-head"><div className="primary-artifact-title"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><div><strong>{artifactName(artifact)}</strong><small>Entrega principal · {artifact.path}</small></div></div><ExportArtifactButton mission={mission} artifact={artifact} /></div><ArtifactPreview mission={mission} artifact={artifact} /><dl className="artifact-facts">{artifactFacts(artifact).map((fact) => <div key={fact}><dt>{fact}</dt></div>)}</dl>{artifact.delivery_evidence && artifact.delivery_evidence.length > 0 && <small className="artifact-evidence">Declarado por metadados de entrega existentes.</small>}</article>)}{supportingCount > 0 && <p className="delivery-support-note">{supportingCount} artefato{supportingCount === 1 ? " técnico permanece" : "s técnicos permanecem"} nos detalhes técnicos.</p>}</div>;
+}
+
 function ArtifactList({ mission, artifacts }: { mission: Mission; artifacts: Artifact[] }) {
   if (!artifacts.length) return <div className="empty-delivery"><FileBox size={22} aria-hidden="true" /><p>Ainda não há artefatos registrados nesta missão.</p></div>;
-  return <div className="artifact-list">{artifacts.map((artifact) => <a className="artifact-row" key={artifact.path} href={artifactUrl(mission.mission_id, artifact.path)} target="_blank" rel="noreferrer"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><span className="artifact-copy"><strong>{artifact.path}</strong><small>{artifact.mime} · {Math.max(1, Math.round(artifact.size / 1024))} KB</small></span><ChevronRight size={16} aria-hidden="true" /></a>)}</div>;
+  return <div className="artifact-list">{artifacts.map((artifact) => <a className="artifact-row" key={artifact.path} href={artifactUrl(mission.mission_id, artifact.path)} target="_blank" rel="noreferrer"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><span className="artifact-copy"><strong>{artifact.path}</strong><small>{artifact.is_primary ? "Entrega principal · " : ""}{artifact.mime} · {formatBytes(artifact.size)}</small></span><ChevronRight size={16} aria-hidden="true" /></a>)}</div>;
 }
 
 function CapabilityRequestCard({ request, busy, onDecide }: { request: CapabilityRequest; busy: boolean; onDecide: (decision: "approve" | "reject") => void }) {
   return <article className="authorization-card"><div className="authorization-head"><div><span className="section-kicker">Autorização necessária</span><h2>{request.resource}</h2></div><span className="settings-badge settings-badge-muted">aguardando</span></div><p>{request.reason}</p><dl className="authorization-facts"><div><dt>Origem</dt><dd><a href={request.source} target="_blank" rel="noreferrer">{request.source}</a></dd></div><div><dt>Licença</dt><dd>{request.license}</dd></div><div><dt>Custo</dt><dd>{request.cost}</dd></div><div><dt>Operação</dt><dd>{request.operation}</dd></div></dl>{request.permissions.length > 0 && <p><strong>Permissões:</strong> {request.permissions.join(" · ")}</p>}{request.effects.length > 0 && <p><strong>Efeitos:</strong> {request.effects.join(" · ")}</p>}{request.planned_commands.length > 0 && <details className="authorization-details"><summary>Detalhes técnicos e comandos previstos</summary><ul>{request.planned_commands.map((command) => <li className="mono" key={command}>{command}</li>)}</ul></details>}<div className="authorization-actions"><button className="new-mission" onClick={() => onDecide("approve")} disabled={busy}><Check size={14} aria-hidden="true" />Autorizar aquisição</button><button className="details-button" onClick={() => onDecide("reject")} disabled={busy}>Recusar</button></div><p className="authorization-note">A autorização vale somente para esta operação. Uma mudança material exigirá nova autorização.</p></article>;
 }
 
-function TechnicalDetails({ events, mission }: { events: EventRecord[]; mission: Mission | null }) {
-  return <section className="details-panel"><div className="details-head"><div><span className="section-kicker">Evidência opcional</span><h2>Eventos do executor</h2></div><span className="event-count">{events.length} eventos</span></div>{mission?.error && <div className="error-callout"><CircleHelp size={16} aria-hidden="true" /><span>{mission.error}</span></div>}<div className="event-list">{events.length === 0 ? <p className="empty-note">Os eventos aparecerão enquanto o executor trabalhar.</p> : events.slice(-16).map((event) => <div className="event-row" key={`${event.sequence}-${event.type}`}><span className="event-sequence">{String(event.sequence).padStart(3, "0")}</span><span className="event-type">{event.type}</span><span className="event-payload">{typeof event.payload === "object" ? JSON.stringify(event.payload) : String(event.payload)}</span></div>)}</div></section>;
+function TechnicalDetails({ events, mission, artifacts }: { events: EventRecord[]; mission: Mission | null; artifacts: Artifact[] }) {
+  return <section className="details-panel"><div className="details-head"><div><span className="section-kicker">Evidência opcional</span><h2>Eventos do executor</h2></div><span className="event-count">{events.length} eventos</span></div>{mission?.error && <div className="error-callout"><CircleHelp size={16} aria-hidden="true" /><span>{mission.error}</span></div>}<div className="event-list">{events.length === 0 ? <p className="empty-note">Os eventos aparecerão enquanto o executor trabalhar.</p> : events.slice(-16).map((event) => <div className="event-row" key={`${event.sequence}-${event.type}`}><span className="event-sequence">{String(event.sequence).padStart(3, "0")}</span><span className="event-type">{event.at ? `${formatEventTime(event.at)} · ` : ""}{event.type}</span><span className="event-payload">{typeof event.payload === "object" ? JSON.stringify(event.payload) : String(event.payload)}</span></div>)}</div>{mission && <div className="technical-artifacts"><div className="details-head"><div><span className="section-kicker">Workspace autorizado</span><h3>Artefatos e evidências</h3></div><span className="event-count">{artifacts.length} arquivos</span></div><ArtifactList mission={mission} artifacts={artifacts} /></div>}</section>;
 }
 
 function MemoryEditor({ memory, onSaved }: { memory: CognitiveMemory; onSaved: (config: CognitiveConfig) => void }) {
@@ -712,8 +886,8 @@ function MemoryList({ memories, onSaved }: { memories: CognitiveMemory[]; onSave
 function DecisionCenter({ missions, requests, authorizationBusy, onDecide, onSelectMission }: { missions: Mission[]; requests: CapabilityRequest[]; authorizationBusy: boolean; onDecide: (request: CapabilityRequest, decision: "approve" | "reject") => void; onSelectMission: (missionId: string) => void }) {
   const missionById = new Map(missions.map((mission) => [mission.mission_id, mission]));
   const pending = requests.filter((request) => request.status === "PENDING");
-  const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING", "WAITING_AUTHORIZATION"].includes(mission.status));
-  const impediments = missions.filter((mission) => mission.status === "FAILED" || mission.quality_status === "REJECTED");
+  const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING", "WAITING_AUTHORIZATION", "CANCEL_REQUESTED"].includes(mission.status));
+  const impediments = missions.filter((mission) => mission.status === "FAILED" || mission.status === "RECOVERY_REQUIRED" || mission.quality_status === "REJECTED");
   const deliveries = missions.filter((mission) => mission.status === "COMPLETED" && mission.quality_status !== "REJECTED");
   return <section className="support-panel decision-center"><div className="support-intro"><span className="section-kicker">Acompanhamento</span><h2>Central de decisões</h2><p>Autorizações, impedimentos, trabalhos em andamento e entregas são reunidos a partir dos estados reais do broker.</p></div><div className="decision-summary"><div><strong>{pending.length}</strong><span>autorizações pendentes</span></div><div><strong>{impediments.length}</strong><span>impedimentos</span></div><div><strong>{running.length}</strong><span>em execução</span></div><div><strong>{deliveries.length}</strong><span>entregas</span></div></div><section className="decision-section"><div className="settings-subhead"><div><span className="section-kicker">Aguardando decisão</span><h3>Autorizações do proprietário</h3></div><span className="event-count">{pending.length} pendentes</span></div>{pending.length === 0 ? <p className="empty-note">Nenhuma autorização pendente.</p> : <div className="decision-list">{pending.map((request) => { const mission = missionById.get(request.mission_id); return <article className="decision-row" key={request.request_id}><div><strong>{request.resource}</strong><p>{request.reason}</p><small>{mission?.objective ?? request.mission_id}</small><details><summary>Ver escopo</summary><span>Operação: {request.operation} · Origem: {request.source} · Custo: {request.cost}</span></details></div><div className="decision-actions"><button className="details-button" onClick={() => onSelectMission(request.mission_id)}>Abrir trabalho</button><button className="new-mission" disabled={authorizationBusy} onClick={() => onDecide(request, "approve")}>Aprovar</button><button className="details-button" disabled={authorizationBusy} onClick={() => onDecide(request, "reject")}>Recusar</button></div></article>; })}</div>}</section><section className="decision-section"><div className="settings-subhead"><div><span className="section-kicker">Estado operacional</span><h3>Trabalhos e impedimentos</h3></div></div><div className="decision-list">{[...running.slice(0, 5), ...impediments.slice(0, 5)].length === 0 ? <p className="empty-note">Nenhum trabalho em andamento ou impedimento registrado.</p> : [...running.slice(0, 5), ...impediments.slice(0, 5)].map((mission) => <article className="decision-row" key={`state-${mission.mission_id}`}><div><strong>{mission.objective}</strong><small>{mission.quality_status === "REJECTED" ? mission.quality_reason ?? "Entrega não aprovada" : mission.error ?? statusLabel(mission.status)}</small></div><div className="decision-actions"><StatusPill status={mission.status} qualityStatus={mission.quality_status} /><button className="details-button" onClick={() => onSelectMission(mission.mission_id)}>Abrir</button></div></article>)}</div></section><section className="decision-section"><div className="settings-subhead"><div><span className="section-kicker">Resultado</span><h3>Entregas disponíveis</h3></div></div><div className="decision-list">{deliveries.slice(0, 5).length === 0 ? <p className="empty-note">Nenhuma entrega concluída ainda.</p> : deliveries.slice(0, 5).map((mission) => <article className="decision-row" key={`delivery-${mission.mission_id}`}><div><strong>{mission.objective}</strong><small>{formatTime(mission.ended_at)} · {mission.executor}</small></div><div className="decision-actions"><StatusPill status={mission.status} qualityStatus={mission.quality_status} /><button className="details-button" onClick={() => onSelectMission(mission.mission_id)}>Abrir entrega</button></div></article>)}</div></section></section>;
 }
@@ -1175,6 +1349,29 @@ function App() {
     }
   }, []);
   const onOpenFolder = useCallback(() => { if (selectedMission) void api.openFolder(selectedMission.mission_id); }, [selectedMission]);
+  const onCancelMission = useCallback(async () => {
+    if (!selectedMission || !window.confirm("Solicitar o cancelamento desta missão? O broker preservará os eventos e artefatos já registrados.")) return;
+    try {
+      const mission = await api.cancelMission(selectedMission.mission_id);
+      setMissions((current) => [mission, ...current.filter((item) => item.mission_id !== mission.mission_id)]);
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Não foi possível solicitar o cancelamento.");
+    }
+  }, [selectedMission]);
+  const onRecoverMission = useCallback(async () => {
+    if (!selectedMission) return;
+    const nativeResume = selectedMission.recovery?.native_resume_available === true;
+    const strategy = nativeResume && window.confirm("Retomar a sessão nativa comprovada desta missão? Escolha Cancelar para iniciar uma nova tentativa explícita.") ? "native_resume" : "retry";
+    if (!window.confirm("O resultado anterior é desconhecido. Confirmar esta recuperação pode executar o trabalho novamente?")) return;
+    try {
+      const mission = await api.recoverMission(selectedMission.mission_id, strategy, true);
+      setMissions((current) => [mission, ...current.filter((item) => item.mission_id !== mission.mission_id)]);
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Não foi possível recuperar a missão.");
+    }
+  }, [selectedMission]);
 
   return (
     <div className={missionRailOpen ? "app-shell" : "app-shell rail-collapsed"}>
@@ -1188,11 +1385,11 @@ function App() {
             {pendingCapabilityRequest && <CapabilityRequestCard request={pendingCapabilityRequest} busy={authorizationBusy} onDecide={(decision) => void onCapabilityDecision(pendingCapabilityRequest, decision)} />}
             <MissionRuntime key={`${conversationId}-${conversationReady ? "ready" : "loading"}`} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} />
           </section>
-          {selectedMission && <section className="delivery-panel"><div className="details-head"><div><span className="section-kicker">Saída real</span><h2>Artefatos entregues</h2></div><span className="delivery-path mono">{selectedMission.workspace}</span></div><ArtifactList mission={selectedMission} artifacts={artifacts} /></section>}
-          {showDetails && <TechnicalDetails events={events} mission={selectedMission} />}
+          {selectedMission && <section className="delivery-panel"><div className="details-head"><div><span className="section-kicker">Saída real</span><h2>Artefatos entregues</h2></div><span className="delivery-path mono">{selectedMission.workspace}</span></div><PrimaryArtifactDelivery mission={selectedMission} artifacts={artifacts} /></section>}
+          {showDetails && <TechnicalDetails events={events} mission={selectedMission} artifacts={artifacts} />}
         </>}
       </main>
-      <MissionTrack mission={selectedMission} artifacts={artifacts} onOpenFolder={onOpenFolder} />
+      <MissionTrack mission={selectedMission} artifacts={artifacts} onOpenFolder={onOpenFolder} onCancel={() => void onCancelMission()} onRecover={() => void onRecoverMission()} />
     </div>
   );
 }

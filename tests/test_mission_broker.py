@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from control_os.mission_broker import MissionBroker
+from control_os.mission_broker import CODEX_IDLE_TIMEOUT_SECONDS, CODEX_MAX_RUNTIME_SECONDS, MissionBroker
 
 
 class MissionBrokerTests(unittest.TestCase):
@@ -39,6 +39,71 @@ class MissionBrokerTests(unittest.TestCase):
                 mission = broker.submit("crie um arquivo", preflight=preflight)
                 self.assertEqual("light", mission["preflight"]["complexity"])
                 self.assertIn("criar o arquivo solicitado", broker._prompt("crie um arquivo", preflight=preflight))
+            finally:
+                broker.close()
+
+    def test_original_request_is_preserved_separately_from_dispatch_plan(self):
+        cases = [
+            ("desenvolvimento", "Implementar o arquivo solicitado preservando a API", "não alterar o avaliador"),
+            ("audiovisual", "Produzir o vídeo conforme o briefing completo", "usar o pipeline profissional já existente"),
+            ("pesquisa", "Entregar uma síntese verificável", "separar fatos de hipóteses"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                for specialty, plan, original in cases:
+                    mission = broker.submit(plan, original_request=f"{original} ({specialty})")
+                    self.assertEqual(f"{original} ({specialty})", mission["original_request"])
+                    prompt = broker._prompt(plan, original_request=mission["original_request"])
+                    self.assertIn(f"{original} ({specialty})", prompt)
+                    self.assertIn(plan, prompt)
+                    self.assertLess(prompt.index(f"{original} ({specialty})"), prompt.index(plan))
+            finally:
+                broker.close()
+
+    def test_artifacts_exclude_dependencies_and_caches_but_keep_project_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("coletar somente artefatos pertinentes")
+                workspace = Path(mission["workspace"])
+                (workspace / "src").mkdir()
+                (workspace / "src" / "main.py").write_text("print('ok')", encoding="utf-8")
+                (workspace / "node_modules").mkdir()
+                (workspace / "node_modules" / "package.js").write_text("dependency", encoding="utf-8")
+                (workspace / ".cache").mkdir()
+                (workspace / ".cache" / "provider.bin").write_bytes(b"cache")
+                self.assertEqual(["src/main.py"], [item["path"] for item in broker.artifacts(mission["mission_id"])])
+            finally:
+                broker.close()
+
+    def test_artifacts_mark_only_declared_delivery_as_primary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("expor uma entrega declarada")
+                workspace = Path(mission["workspace"])
+                (workspace / "artifacts").mkdir()
+                (workspace / "renders").mkdir()
+                (workspace / "renders" / "final.mp4").write_bytes(b"final")
+                (workspace / "renders" / "preview.mp4").write_bytes(b"preview")
+                (workspace / "artifacts" / "publish_log.json").write_text(
+                    json.dumps({"entries": [{"status": "exported", "export_path": "renders/final.mp4"}]}),
+                    encoding="utf-8",
+                )
+                (workspace / "artifacts" / "render_report.json").write_text(
+                    json.dumps({"outputs": [{"path": "renders/final.mp4", "resolution": "1080x1920", "duration_seconds": 30.0}]}),
+                    encoding="utf-8",
+                )
+                artifacts = {item["path"]: item for item in broker.artifacts(mission["mission_id"])}
+                self.assertTrue(artifacts["renders/final.mp4"]["is_primary"])
+                self.assertEqual("primary", artifacts["renders/final.mp4"]["role"])
+                self.assertFalse(artifacts["renders/preview.mp4"]["is_primary"])
+                self.assertEqual("1080x1920", artifacts["renders/final.mp4"]["metadata"]["resolution"])
+                self.assertIn("artifacts/publish_log.json:export_path", artifacts["renders/final.mp4"]["delivery_evidence"])
             finally:
                 broker.close()
 
@@ -291,6 +356,81 @@ class MissionBrokerTests(unittest.TestCase):
             finally:
                 broker.close()
 
+    def test_codex_completion_requires_native_turn_and_can_recover_json_message(self):
+        completed = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "resposta final"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
+        ]
+        incomplete = [completed[0]]
+        self.assertTrue(MissionBroker._codex_completion_observed(completed))
+        self.assertEqual("resposta final", MissionBroker._codex_assistant_text(completed))
+        self.assertFalse(MissionBroker._codex_completion_observed(incomplete))
+        self.assertIsNone(MissionBroker._codex_native_error(completed))
+
+    def test_codex_timeout_uses_activity_before_the_finite_maximum(self):
+        self.assertGreater(CODEX_MAX_RUNTIME_SECONDS, 1_800.0)
+        self.assertIsNone(MissionBroker._codex_timeout_reason(1_801.0, 1.0))
+        self.assertEqual("idle", MissionBroker._codex_timeout_reason(120.0, CODEX_IDLE_TIMEOUT_SECONDS))
+        self.assertEqual("maximum", MissionBroker._codex_timeout_reason(CODEX_MAX_RUNTIME_SECONDS, 1.0))
+
+    def test_codex_timeout_policy_is_provable_with_reduced_limits(self):
+        self.assertIsNone(MissionBroker._codex_timeout_reason(4.0, 1.0, max_runtime=5.0, idle_timeout=2.0))
+        self.assertEqual("idle", MissionBroker._codex_timeout_reason(4.0, 2.0, max_runtime=5.0, idle_timeout=2.0))
+        self.assertEqual("maximum", MissionBroker._codex_timeout_reason(5.0, 1.0, max_runtime=5.0, idle_timeout=2.0))
+
+    def test_event_timestamps_activity_and_native_identity_are_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("registrar atividade nativa")
+                event_at = "2026-12-11T03:00:00+00:00"
+                with patch.object(broker, "_now", return_value=event_at):
+                    broker._persist_event(
+                        mission["mission_id"],
+                        Path(mission["event_log"]),
+                        {"type": "thread.started", "provider": "codex-provider", "model": "codex-model", "version": "codex-test"},
+                    )
+                observed = broker.show(mission["mission_id"])
+                self.assertEqual(event_at, observed["last_activity_at"])
+                self.assertEqual("ACTIVE", observed["activity_state"])
+                self.assertEqual("codex-provider", observed["native_provider"])
+                self.assertEqual("codex-model", observed["native_model"])
+                self.assertEqual("codex-test", observed["native_version"])
+                self.assertEqual(event_at, broker.event_records(mission["mission_id"])[-1]["at"])
+            finally:
+                broker.close()
+
+    def test_owned_process_tree_termination_is_scoped_to_root_pid(self):
+        class OwnedProcess:
+            pid = 43210
+
+            def __init__(self):
+                self.poll_calls = 0
+                self.terminate_calls = 0
+
+            def poll(self):
+                self.poll_calls += 1
+                return None if self.poll_calls == 1 else 0
+
+            def terminate(self):
+                self.terminate_calls += 1
+
+        process = OwnedProcess()
+        with patch("control_os.mission_broker.os.name", "nt"), patch("control_os.mission_broker.subprocess.run") as run:
+            MissionBroker._terminate_owned_process(process)
+        self.assertEqual(["taskkill", "/PID", "43210", "/T"], run.call_args.args[0])
+        self.assertNotIn("/F", run.call_args.args[0])
+        self.assertEqual(0, process.terminate_calls)
+
+    def test_codex_native_error_is_preserved_without_accepting_artifact_alone(self):
+        events = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "arquivo validado"}},
+            {"type": "item.completed", "item": {"type": "error", "message": "runtime indisponível"}},
+        ]
+        self.assertEqual("runtime indisponível", MissionBroker._codex_native_error(events))
+        self.assertFalse(MissionBroker._codex_completion_observed(events))
+
     def test_capability_request_pauses_mission_until_explicit_authorization(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -354,6 +494,120 @@ class MissionBrokerTests(unittest.TestCase):
                         "operation": "ler D:\\Romel\\segredo",
                         "planned_commands": [],
                     })
+            finally:
+                broker.close()
+
+    def test_cancel_queued_is_confirmed_idempotently_and_never_dispatches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("cancelar antes do despacho")
+                cancelled = broker.cancel_mission(mission["mission_id"])
+                self.assertEqual("CANCELLED", cancelled["status"])
+                self.assertEqual("CONFIRMED", cancelled["cancellation_status"])
+                self.assertEqual("QUEUED", cancelled["last_proven_state"])
+                repeated = broker.cancel_mission(mission["mission_id"])
+                self.assertEqual("CANCELLED", repeated["status"])
+                self.assertEqual({}, broker._workers)
+                self.assertTrue(any(event["type"] == "mission.cancel_confirmed" for event in broker.event_records(mission["mission_id"])))
+                self.assertEqual("CANCELLED", broker.start_async(mission["mission_id"])["status"])
+            finally:
+                broker.close()
+
+    def test_cancel_during_controlled_execution_uses_owned_runtime_and_preserves_evidence(self):
+        class ControlledProcess:
+            def __init__(self):
+                self.alive = True
+
+            def poll(self):
+                return None if self.alive else 0
+
+        class ControlledRuntime:
+            def __init__(self):
+                self.process = ControlledProcess()
+                self.cancel_calls = 0
+
+            def cancel(self):
+                self.cancel_calls += 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("cancelar durante execução")
+                workspace = Path(mission["workspace"])
+                (workspace / "partial.txt").write_text("artefato preservado", encoding="utf-8")
+                broker._update(mission["mission_id"], status="RUNNING", started_at=broker._now(), process_pid=43210)
+                runtime = ControlledRuntime()
+                broker._register_execution(mission["mission_id"], runtime)
+                requested = broker.cancel_mission(mission["mission_id"])
+                self.assertEqual("CANCEL_REQUESTED", requested["status"])
+                self.assertEqual("REQUESTED", requested["cancellation_status"])
+                self.assertEqual(1, runtime.cancel_calls)
+                runtime.process.alive = False
+                broker._unregister_execution(mission["mission_id"])
+                confirmed = broker._maybe_confirm_cancellation(mission["mission_id"])
+                self.assertEqual("CANCELLED", confirmed["status"])
+                self.assertEqual(["partial.txt"], [item["path"] for item in broker.artifacts(mission["mission_id"])])
+                event_types = [event["type"] for event in broker.event_records(mission["mission_id"])]
+                self.assertIn("mission.cancel_requested", event_types)
+                self.assertIn("mission.cancel_confirmed", event_types)
+            finally:
+                broker.close()
+
+    def test_cancel_blocks_evaluation_and_learning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("não avaliar após cancelamento")
+                broker.cancel_mission(mission["mission_id"])
+                calls = []
+                broker.configure_quality_evaluator(lambda *_args: calls.append(True) or {"decision": "approve"})
+                result = broker.evaluate_quality(mission["mission_id"])
+                self.assertEqual("CANCELLED", result["status"])
+                self.assertEqual([], calls)
+                with self.assertRaises(ValueError):
+                    broker.incorporate_knowledge(mission["mission_id"], "não aprender", "knowledge", ["x.md"])
+            finally:
+                broker.close()
+
+    def test_restart_marks_unknown_execution_for_explicit_recovery_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db_path = root / "state.db"
+            first = MissionBroker(root, db_path, codex_path="missing-codex")
+            mission = first.submit("recuperar após interrupção")
+            first._update(mission["mission_id"], status="RUNNING", started_at=first._now(), native_session_id="native-1")
+            first.close()
+            second = MissionBroker(root, db_path, codex_path="missing-codex")
+            try:
+                recovered = second.show(mission["mission_id"])
+                self.assertEqual("RECOVERY_REQUIRED", recovered["status"])
+                self.assertFalse(recovered["recovery"]["automatic_retry"])
+                with self.assertRaises(ValueError):
+                    second.recover_mission(mission["mission_id"], "retry")
+                with patch.object(second, "start_async", return_value=second.show(mission["mission_id"])) as start:
+                    second.recover_mission(mission["mission_id"], "retry", confirm_unknown=True)
+                self.assertTrue(start.called)
+                self.assertEqual("QUEUED", second.show(mission["mission_id"])["status"])
+                self.assertTrue(any(event["type"] == "mission.recovery_required" for event in second.event_records(mission["mission_id"])))
+            finally:
+                second.close()
+
+    def test_traceability_uses_existing_settings_and_records_missing_historical_executor_mission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                trace = broker.operational_traceability()
+                self.assertIn("Electron/React", trace["canonical_path"])
+                self.assertIn("MissionStore", trace["preserved_experimental_path"])
+                self.assertEqual("NOT_TRACKED", trace["historical_executors_001"]["status"])
+                self.assertEqual("NOT_TRACKED", broker.cognitive_setting("mission.executors-001.status"))
+                self.assertEqual("failed_latest_validation", trace["executor_classification"]["cline"]["classification"])
+                self.assertEqual("manual", trace["executor_classification"]["goose"]["mode"])
             finally:
                 broker.close()
 

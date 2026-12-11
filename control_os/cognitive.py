@@ -454,7 +454,7 @@ class CognitiveAssistant:
                 for item in self.broker.learned_knowledge(20)
             ],
         }
-        provider = self.providers.build_provider(context={"mission_id": mission_id})
+        provider = self.providers.build_provider(context={"mission_id": mission["mission_id"]})
         return provider.interpret(DIAGNOSTIC_PROMPT, [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
 
     def handle(self, conversation_id: str, content: str, attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -545,6 +545,7 @@ class CognitiveAssistant:
                 selection_mode=str(selection["selection_mode"]),
                 selection_reason=str(selection["selection_reason"]),
                 preflight=preflight,
+                original_request=content,
             )
             self.broker.attach_provider_calls(correlation_id, mission["mission_id"])
             self.broker.save_attachments(mission["mission_id"], attachments)
@@ -603,15 +604,29 @@ class CognitiveAssistant:
 
     def _load_catalog_summary(self) -> str:
         labels: list[str] = []
+        observed: list[str] = []
+        in_observed_state = False
         try:
             for line in self.catalog_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped == "## Estado observado":
+                    in_observed_state = True
+                    continue
+                if in_observed_state and stripped.startswith("## "):
+                    in_observed_state = False
+                if in_observed_state and stripped.startswith("-"):
+                    observed.append(stripped[1:].strip())
+                elif in_observed_state and observed and line.startswith("  ") and stripped:
+                    observed[-1] = f"{observed[-1]} {stripped}"
                 cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
                 if len(cells) >= 2 and cells[0] not in {"Especialidade", "---"} and not set(cells[0]) <= {"-"}:
                     labels.append(cells[0])
         except OSError:
             labels = []
         available = ", ".join(labels) or SPECIALTIES
-        return f"O catálogo de capacidades real está em {self.catalog_path}; especialidades disponíveis: {available}."
+        observed_text = " ".join(observed)
+        suffix = f" Recursos locais observados no catálogo: {observed_text}" if observed_text else ""
+        return f"O catálogo de capacidades real está em {self.catalog_path}; especialidades disponíveis: {available}.{suffix}"
 
     def _apply_memory_updates(self, decision: dict[str, Any]) -> None:
         if not self._memory_enabled() or not isinstance(decision.get("memory_updates"), list):
@@ -647,7 +662,7 @@ class CognitiveAssistant:
         mission = next((item for item in missions if item["mission_id"] == mission_id), None) if mission_id else (missions[0] if missions else None)
         if not mission:
             return "Ainda não há missões registradas no histórico."
-        label = {"QUEUED": "na fila", "RUNNING": "em execução", "EVALUATING": "em avaliação", "CORRECTING": "em aperfeiçoamento", "COMPLETED": "entregue", "FAILED": "falhou"}.get(mission["status"], mission["status"])
+        label = {"QUEUED": "na fila", "RUNNING": "em execução", "EVALUATING": "em avaliação", "CORRECTING": "em aperfeiçoamento", "COMPLETED": "entregue", "FAILED": "falhou", "CANCEL_REQUESTED": "cancelamento solicitado", "CANCELLED": "cancelada", "RECOVERY_REQUIRED": "aguarda recuperação"}.get(mission["status"], mission["status"])
         if mission.get("quality_status") == "REJECTED":
             label = "não aprovada; correção registrada"
         detail = ""
@@ -664,7 +679,7 @@ class CognitiveAssistant:
             return "Ainda não há missões registradas no histórico."
         lines = ["Histórico recente:"]
         for mission in missions[:8]:
-            label = {"QUEUED": "na fila", "RUNNING": "em execução", "EVALUATING": "em avaliação", "CORRECTING": "em aperfeiçoamento", "COMPLETED": "entregue", "FAILED": "falhou"}.get(mission["status"], mission["status"])
+            label = {"QUEUED": "na fila", "RUNNING": "em execução", "EVALUATING": "em avaliação", "CORRECTING": "em aperfeiçoamento", "COMPLETED": "entregue", "FAILED": "falhou", "CANCEL_REQUESTED": "cancelamento solicitado", "CANCELLED": "cancelada", "RECOVERY_REQUIRED": "aguarda recuperação"}.get(mission["status"], mission["status"])
             if mission.get("quality_status") == "REJECTED":
                 label = "não aprovada"
             lines.append(f"- {label}: {mission['objective'][:120]}")

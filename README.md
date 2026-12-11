@@ -30,7 +30,7 @@ Para desenvolvimento a partir do código-fonte:
 - Os CLIs desejados devem estar instalados e autenticados por seus mecanismos oficiais.
 
 Para o instalador Windows x64, o usuário final não precisa instalar Python ou Node.js. O backend
-O backend Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.1.exe`; a inteligência,
+O backend Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.2.exe`; a inteligência,
 credenciais e executores continuam sendo configurados no primeiro uso.
 
 - SQLite é usado para missões, memória conversacional, configurações e aprendizado aprovado.
@@ -64,7 +64,7 @@ npm install
 npm run dist
 ```
 
-O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.1.exe`, com atalho no Menu
+O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.2.exe`, com atalho no Menu
 Iniciar e na área de trabalho, opção de diretório de instalação e desinstalador. O banco, as
 configurações, a memória, as missões e a chave protegida ficam no diretório de dados do usuário do
 Electron, fora da instalação; a desinstalação não apaga esses dados.
@@ -72,8 +72,8 @@ Electron, fora da instalação; a desinstalação não apaga esses dados.
 PRODUCT-004 e HOTFIX-001 foram validados em instalação limpa: inicialização, onboarding até a configuração de
 Agnes, health check, descoberta dos executores instalados, reinício com o banco preservado e
 desinstalação com dados do usuário preservados. A build validada foi x64, Electron 45.6.1,
-backend PyInstaller 6.20.0. O instalador 0.1.0-alpha e seu hash anterior são preservados; o
-hash do 0.1.1-alpha é informado junto do instalador gerado para esta release.
+backend PyInstaller 6.20.0. Os instaladores 0.1.0 e 0.1.1 permanecem preservados; o hash do
+0.1.2 é informado junto do instalador gerado para esta release.
 
 O instalador não copia credenciais, histórico, projetos, tokens ou `data` do ambiente de
 desenvolvimento. OpenCode não é copiado: se já estiver instalado, o MELO ONE o descobre pelo
@@ -104,10 +104,10 @@ Após uma falha de execução ou reprovação, Agnes diagnostica a causa prováv
 
 Agnes recebe o histórico de duração, qualidade, tentativas, correções, consumo e custo conhecido dos executores. Esses indicadores orientam a adequação da seleção, sem transformar o broker em um ranking rígido de menor preço.
 
-Há evidência histórica de uma missão aprovada pelo Cline, mas a revalidação do HOTFIX-001 pela
-interface encontrou indisponibilidade externa no hub nativo: `session.create` excede o timeout de
-30 segundos. A causa e a orientação ficam visíveis no cartão; nenhuma resposta `--version` conta
-como prova operacional.
+Há evidência histórica de uma missão aprovada pelo Cline. A validação atual da ARQUITETURA-003
+foi executada explicitamente com Agnes / `agnes-3.0-flash` e percorreu execução, artefato,
+resposta e avaliação persistida; o timeout histórico de `session.create` permanece registrado,
+mas não representa o estado atual após a correção declarada pelo proprietário.
 
 Somente uma entrega `APPROVED` pode ser incorporada ao aprendizado permanente em `data/learned_knowledge/`. Agnes seleciona os artefatos reutilizáveis e pode marcar conhecimento anterior ativo para substituição, preservando a fonte e as limitações declaradas.
 
@@ -115,20 +115,38 @@ Somente uma entrega `APPROVED` pode ser incorporada ao aprendizado permanente em
 
 | Executor | Versão | Provedor / modelo observado | Comunicação e recursos | Resultado real | Seleção automática |
 |---|---:|---|---|---|---|
-| Codex | 0.174.0 | configuração nativa | CLI não interativa, ferramentas e Skills nativas | operacional; padrão histórico do broker | Sim |
+| Codex | 0.175.0 | configuração nativa | CLI não interativa, ferramentas e Skills nativas | operacional; prova pós-correção aprovada | Sim |
 | OpenCode | 2.4.3 | configuração nativa | ACP, plugins, Skills e MCP nativos | operacional, prova real anterior aprovada | Sim |
-| Claude Code | 2.1.332 | autenticação nativa Claude Code | `--print`, `stream-json`, retomada e recursos nativos | operacional, prova real com revisão aprovada | Sim |
-| Cline | 3.0.73 | Agnes / `agnes-3.0-flash` | CLI JSON, autoaprovação nativa, ferramentas/plugins/Skills/MCP | revalidação falhou: timeout do hub nativo | Não enquanto não houver nova prova |
+| Claude Code | 2.1.341 | autenticação nativa Claude Code | `--print`, `stream-json`, retomada e recursos nativos | operacional; prova anterior aprovada, fingerprint atual pendente | Sim |
+| Cline | 3.0.76 | Agnes / `agnes-3.0-flash` | CLI JSON, autoaprovação nativa, ferramentas/plugins/Skills/MCP | operacional; prova ARQUITETURA-003 aprovada | Sim |
 | Goose | 1.61.1 | `custom_agnes` / `agnes-3.0-flash` | CLI `stream-json`, extensões e ferramentas nativas | prova real aprovada após correções | Não |
-| Hermes | 0.23.6 | Agnes / `agnes-3.0-flash` | bridge programático e ferramentas nativas | prova moderada aprovada após correção | Não; experimental |
+| Hermes | 0.23.6 | Agnes / `agnes-3.0-flash` | bridge programático e ferramentas nativas | preservado, fora do conjunto homologado | Não; excluído |
 
-Codex, OpenCode e Claude Code permanecem candidatos automáticos. Cline permanece fora do catálogo
-elegível enquanto a prova funcional não for aprovada; quando voltar a responder, a regra existente
-continua exigindo configuração, operação, habilitação, autorização e missão concluída/aprovada.
-Goose e Hermes permanecem fora da seleção automática. O padrão quando Agnes não pode justificar uma
-escolha continua sendo Codex.
+Codex, OpenCode, Claude Code e Cline permanecem candidatos automáticos, sujeitos às regras
+existentes de configuração, operação, habilitação, autorização e missão aprovada. Goose permanece
+operacional manual em `custom_agnes`; Hermes fica fora do conjunto operacional homologado. O padrão
+quando Agnes não pode justificar uma escolha continua sendo Codex.
 
 Na tela **Configurações → Executores** é possível ver instalação, caminho do executável/runtime, versão, provedor, modelo e autenticação informada pelo adaptador; salvar o caminho local, testar, habilitar/desabilitar e permitir/impedir seleção automática. O caminho é validado como arquivo existente ou comando no `PATH` e é salvo no SQLite; credenciais não são copiadas entre executores.
+
+As provas da ARQUITETURA-003 estão persistidas em `data/e2e_missions.db`: Cline e Goose foram
+executados com Agnes real, e Codex foi executado após a correção de terminal, todos com artefato,
+resposta e avaliação Agnes aprovados no fluxo final. O timeout do hub do Cline em 09/12/2026 é
+mantido como histórico, não como estado atual. O identificador histórico `EXECUTORS-001` não foi
+localizado nos registros disponíveis: seu estado é **NOT_TRACKED**, sem resultados, evidências ou
+missão retrospectiva inventados.
+
+## Cancelamento, recuperação e rastreabilidade
+
+O caminho produtivo canônico permanece **Electron/React → Web API → CognitiveAssistant/Agnes → MissionBroker → native CLI executors**. `MissionStore`, `ExecutorCoordinator` e `GovernanceKernel` continuam preservados como caminho experimental/legado e não são promovidos automaticamente.
+
+O cancelamento usa os mecanismos nativos do executor registrado. `CANCEL_REQUESTED` significa que o pedido foi persistido e encaminhado; `CANCELLED` só é gravado após confirmação de que o runtime próprio terminou. Cancelamentos repetidos são idempotentes, impedem novo despacho, correção, aprovação, autorização ou aprendizado e preservam eventos, artefatos e identidade da missão. Se o broker reiniciar com uma execução ativa sem estado nativo confirmado, a missão passa a `RECOVERY_REQUIRED`; não há retry silencioso. A recuperação exige estratégia explícita: retomada de sessão nativa para OpenCode, Claude Code, Cline ou Goose quando a sessão existir, ou nova tentativa confirmada quando não houver retomada comprovada.
+
+O Codex mantém um teto finito de 7.200 segundos, mas não é interrompido por esse teto enquanto a execução permanece ativa dentro do prazo. Cada evento nativo atualiza `last_activity_at`; após 600 segundos sem evento a missão é sinalizada como `WAITING`, e após 1.800 segundos sem atividade é encerrada como `STALLED`. O estado `activity_state`, a última atividade, timestamps individuais dos eventos e provider/model/version observados são expostos pela API e pelo stream existente. O encerramento do Codex usa somente a árvore do PID registrado pela missão.
+
+O inventário de artefatos continua sendo o mecanismo único de acesso ao workspace autorizado. Metadados existentes de publicação, revisão e renderização (`publish_log`, `final_review` e `render_report`) identificam a entrega principal; a interface apresenta somente essa entrega no painel de saída, usa o player nativo para vídeo/áudio/imagem/documento compatível e oferece exportação com nome e destino escolhidos pelo sistema do navegador. Intermediários e evidências permanecem no painel de detalhes técnicos. Sem declaração explícita, nenhum arquivo é promovido por extensão ou tamanho.
+
+Esses estados, a classificação atual dos executores, o caminho canônico, as limitações reais e a ausência rastreável de `EXECUTORS-001` ficam registrados no mecanismo de estado existente e expostos pela API local de saúde/rastreabilidade.
 
 ## MCP e integração remota
 
@@ -148,14 +166,14 @@ O trabalho normal fica no projeto `D:\nucleo-worktrees\UI-001` e no catálogo pr
 
 Comprovado: conversação Agnes, memória, voz local/Edge TTS, avaliação, correção, aprendizado aprovado,
 telemetria, autorizações, persistência e provas reais pela interface de Codex, OpenCode, Claude Code,
-Goose e Hermes. Cline está detectado/configurado, mas a prova atual falhou no hub nativo e por isso
-não é declarado operacional. A suíte local e a build da interface são reexecutadas para a release.
+Cline e Goose. Codex agora exige `turn.completed`, distingue atividade de inatividade dentro de um teto
+finito e preserva a causa de falhas de comunicação; a suíte local e a build da interface foram reexecutadas
+para a release.
 
-Experimental ou limitado: o hub nativo do Cline responde a comandos leves, mas excede 30 segundos ao
-criar uma sessão nesta máquina; `cline doctor fix` não encontrou nem encerrou processos/locks stale e
-não resolveu o timeout. Hermes funciona em provas curta/moderada, mas não demonstrou administração
-confiável de missões longas; Goose só deve ser usado manualmente após a prova Agnes; custos não
-informados pelos provedores permanecem desconhecidos. Execuções externas criadas fora do
+Experimental ou limitado: Hermes permanece fora do conjunto operacional homologado; Goose deve ser
+usado manualmente após a prova Agnes; custos não informados pelos provedores permanecem desconhecidos.
+O fingerprint atual do Claude Code mudou desde sua última validação, portanto a validação específica
+da versão atual permanece pendente sem evidência de regressão. Execuções externas criadas fora do
 `MissionBroker` não são importadas retroativamente e não contam como missões registradas.
 
 Aquisição controlada: o mecanismo mínimo foi integrado ao Mission Broker e à mesma SQLite, sem transportar o `GovernanceKernel` antigo. Uma solicitação registra recurso, motivo, origem HTTPS, licença, custo, permissões, efeitos, operação e comandos previstos; a autorização fica vinculada ao fingerprint dessa operação. O estado `WAITING_AUTHORIZATION` bloqueia a missão até decisão explícita. Aprovar retoma o mesmo executor com o escopo autorizado; recusar encerra a tentativa sem instalar. O broker não executa comandos arbitrários nem altera permissões globais.

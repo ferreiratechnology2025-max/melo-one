@@ -1,4 +1,4 @@
-export type MissionStatus = "QUEUED" | "RUNNING" | "EVALUATING" | "CORRECTING" | "WAITING_AUTHORIZATION" | "COMPLETED" | "FAILED" | string;
+export type MissionStatus = "QUEUED" | "RUNNING" | "EVALUATING" | "CORRECTING" | "WAITING_AUTHORIZATION" | "CANCEL_REQUESTED" | "CANCELLED" | "RECOVERY_REQUIRED" | "COMPLETED" | "FAILED" | string;
 
 export type MissionResult = {
   mission_id: string;
@@ -31,6 +31,17 @@ export type Mission = {
   quality_reason?: string | null;
   quality_correction?: string | null;
   quality_cycles?: number;
+  cancellation_status?: "NONE" | "REQUESTED" | "CONFIRMED" | "UNKNOWN" | string;
+  cancel_requested_at?: string | null;
+  cancel_confirmed_at?: string | null;
+  last_proven_state?: string | null;
+  last_activity_at?: string | null;
+  activity_state?: "QUEUED" | "ACTIVE" | "WAITING" | "STALLED" | "FINISHED" | string | null;
+  activity_reason?: string | null;
+  native_provider?: string | null;
+  native_model?: string | null;
+  native_version?: string | null;
+  recovery?: { status?: string; kind?: string; native_resume_available?: boolean; process_alive?: boolean; decision?: { strategy?: string } } | null;
   capability_requests?: CapabilityRequest[];
   result?: MissionResult;
 };
@@ -59,11 +70,18 @@ export type Artifact = {
   location: string;
   size: number;
   mime: string;
+  role?: "primary" | "supporting" | string;
+  is_primary?: boolean;
+  previewable?: boolean;
+  download_name?: string;
+  delivery_evidence?: string[];
+  metadata?: Record<string, string | number | boolean | null>;
 };
 
 export type EventRecord = {
   sequence: number;
   type: string;
+  at?: string | null;
   payload: unknown;
 };
 
@@ -253,6 +271,12 @@ export const api = {
     body: JSON.stringify({ executor, confirm_cost: true }),
   }),
   getMission: (missionId: string) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}`),
+  cancelMission: (missionId: string) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/cancel`, { method: "POST" }),
+  recoverMission: (missionId: string, strategy: "native_resume" | "retry", confirmUnknown = false) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/recover`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ strategy, confirm_unknown: confirmUnknown }),
+  }),
   getArtifacts: (missionId: string) => request<{ artifacts: Artifact[] }>(`/api/missions/${encodeURIComponent(missionId)}/artifacts`),
   getEvents: (missionId: string) => request<{ events: EventRecord[] }>(`/api/missions/${encodeURIComponent(missionId)}/events`),
   getCapabilityRequests: (missionId: string) => request<{ requests: CapabilityRequest[] }>(`/api/missions/${encodeURIComponent(missionId)}/capability-requests`),

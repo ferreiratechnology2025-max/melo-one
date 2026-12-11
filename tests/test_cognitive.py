@@ -158,6 +158,16 @@ class CognitiveTests(unittest.TestCase):
             finally:
                 broker.close()
 
+    def test_catalog_summary_exposes_curated_local_capabilities(self):
+        with TemporaryDirectory() as directory:
+            assistant, broker = self.make_assistant(Path(directory))
+            try:
+                self.assertIn(r"D:\melo-skills", assistant.catalog_summary)
+                self.assertIn(r"D:\OpenMontage", assistant.catalog_summary)
+                self.assertIn("Chatterbox", assistant.catalog_summary)
+            finally:
+                broker.close()
+
     def test_delegate_uses_broker_and_profile_is_safe(self):
         with TemporaryDirectory() as directory:
             assistant, broker = self.make_assistant(Path(directory))
@@ -167,6 +177,11 @@ class CognitiveTests(unittest.TestCase):
                 self.assertTrue(broker.started)
                 self.assertEqual(len(broker.list()), 1)
                 self.assertEqual("light", broker.list()[0]["preflight"]["complexity"])
+                mission = broker.list()[0]
+                self.assertEqual("delegue um artefato", mission["original_request"])
+                dispatch_prompt = broker._prompt(mission["objective"], original_request=mission["original_request"])
+                self.assertIn("delegue um artefato", dispatch_prompt)
+                self.assertIn("produzir o artefato solicitado", dispatch_prompt)
                 summary = broker.provider_call_summary(reply["mission"]["mission_id"])
                 self.assertEqual(summary["calls"], 1)
                 self.assertEqual(summary["input_tokens"], 5)
@@ -175,6 +190,34 @@ class CognitiveTests(unittest.TestCase):
                 encoded = json.dumps(public)
                 self.assertNotIn("test-secret", encoded)
                 self.assertEqual(public["profiles"][0]["credential_env_ref"], "COGNITIVE_TEST_KEY")
+            finally:
+                broker.close()
+
+    def test_failure_diagnosis_reaches_agnes_with_the_mission_identity(self):
+        class DiagnosticProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def interpret(self, *_args, **_kwargs):
+                self.calls += 1
+                return {
+                    "cause_category": "quality",
+                    "cause": "a verificação falhou",
+                    "recoverable": True,
+                    "next_action": "correct",
+                    "alternative": "corrigir somente a etapa defeituosa",
+                }
+
+        with TemporaryDirectory() as directory:
+            assistant, broker = self.make_assistant(Path(directory))
+            provider = DiagnosticProvider()
+            assistant.providers.build_provider = lambda **_kwargs: provider
+            try:
+                mission = broker.submit("diagnosticar um impedimento controlado", executor="codex")
+                diagnosis = broker.diagnose_failure(mission["mission_id"], "execution")
+                self.assertEqual("quality", diagnosis["cause_category"])
+                self.assertEqual("correct", diagnosis["next_action"])
+                self.assertEqual(1, provider.calls)
             finally:
                 broker.close()
 

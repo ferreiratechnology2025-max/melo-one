@@ -19,7 +19,7 @@ from .voice import VoiceError
 
 
 MAX_BODY_BYTES = 25 * 1024 * 1024
-TERMINAL_STATES = {"COMPLETED", "FAILED"}
+TERMINAL_STATES = {"COMPLETED", "FAILED", "CANCELLED", "RECOVERY_REQUIRED"}
 
 
 def _configuration_error_message(error: ValueError) -> str:
@@ -105,7 +105,11 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                     "service": "jarvis",
                     "executor": self.jarvis.broker.default_executor(),
                     "executors": self.jarvis.broker.available_executors(),
+                    "traceability": self.jarvis.broker.operational_traceability(),
                 })
+                return
+            if parts == ["api", "traceability"]:
+                self._json(self.jarvis.broker.operational_traceability())
                 return
             if parts == ["api", "executors"]:
                 self._json({
@@ -366,8 +370,16 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                     ), 201)
                     return
                 if action == "resume":
+                    if self.jarvis.broker.show(mission_id).get("status") == "RECOVERY_REQUIRED":
+                        raise RequestError("a missão interrompida exige uma estratégia explícita em /recover", 409)
                     self.jarvis.broker.start_async(mission_id)
                     self._json(self.jarvis.broker.show(mission_id))
+                    return
+                if action == "recover":
+                    payload = self._read_json()
+                    strategy = str(payload.get("strategy", "")).strip()
+                    confirm_unknown = payload.get("confirm_unknown") is True
+                    self._json(self.jarvis.broker.recover_mission(mission_id, strategy, confirm_unknown=confirm_unknown))
                     return
                 if action == "open-folder":
                     workspace = self.jarvis.broker.authorized_workspace(mission_id)
@@ -382,7 +394,8 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                         self._json({"opened": True, "path": str(workspace)})
                     return
                 if action == "cancel":
-                    self._json({"supported": False, "message": "cancelamento não é suportado pelo núcleo atual"}, 501)
+                    mission = self.jarvis.broker.cancel_mission(mission_id)
+                    self._json(mission, 202 if mission.get("status") == "CANCEL_REQUESTED" else 200)
                     return
             self._json({"error": "rota não encontrada"}, 404)
         except KeyError as exc:
@@ -406,6 +419,10 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
         if any(part in {"", ".", ".."} or "\\" in part for part in relative_parts):
             raise RequestError("caminho de artefato inválido", 400)
         workspace = self.jarvis.broker.authorized_workspace(mission_id)
+        relative = Path(*relative_parts).as_posix()
+        listed_paths = {item["path"] for item in self.jarvis.broker.artifacts(mission_id)}
+        if relative not in listed_paths:
+            raise RequestError("artefato não encontrado", 404)
         artifact = (workspace.joinpath(*relative_parts)).resolve()
         try:
             artifact.relative_to(workspace)
@@ -413,14 +430,57 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
             raise PermissionError("artefato fora do workspace autorizado") from exc
         if not artifact.is_file():
             raise RequestError("artefato não encontrado", 404)
-        data = artifact.read_bytes()
         mime, _ = mimetypes.guess_type(artifact.name)
-        self.send_response(200)
+        size = artifact.stat().st_size
+        start = 0
+        end = size - 1
+        status = 200
+        range_header = self.headers.get("Range", "")
+        if range_header:
+            if not range_header.startswith("bytes=") or "," in range_header:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            requested = range_header[6:].split("-", 1)
+            try:
+                if len(requested) != 2:
+                    raise ValueError
+                if requested[0] == "":
+                    suffix = int(requested[1])
+                    if suffix <= 0:
+                        raise ValueError
+                    start = max(0, size - suffix)
+                else:
+                    start = int(requested[0])
+                    end = int(requested[1]) if requested[1] else end
+                    if start < 0 or start >= size or end < start:
+                        raise ValueError
+                    end = min(end, size - 1)
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            status = 206
+        content_length = 0 if size == 0 else max(0, end - start + 1)
+        self.send_response(status)
         self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quote(artifact.name)}")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(content_length))
         self.end_headers()
-        self.wfile.write(data)
+        with artifact.open("rb") as handle:
+            handle.seek(start)
+            remaining = content_length
+            while remaining:
+                chunk = handle.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def _audio(self, data: bytes) -> None:
         self.send_response(200)
@@ -438,14 +498,23 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         last_sequence = 0
-        last_status = None
+        last_snapshot = None
         deadline = time.monotonic() + 6 * 60 * 60
         try:
             while time.monotonic() < deadline:
                 mission = self.jarvis.broker.show(mission_id)
-                if mission["status"] != last_status:
+                snapshot = (
+                    mission.get("status"),
+                    mission.get("activity_state"),
+                    mission.get("last_activity_at"),
+                    mission.get("last_event"),
+                    mission.get("native_provider"),
+                    mission.get("native_model"),
+                    mission.get("native_version"),
+                )
+                if snapshot != last_snapshot:
                     self._sse("status", {"mission": mission})
-                    last_status = mission["status"]
+                    last_snapshot = snapshot
                 for event in self.jarvis.broker.event_records(mission_id):
                     if event["sequence"] > last_sequence:
                         self._sse("event", event)

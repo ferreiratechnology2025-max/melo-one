@@ -6,9 +6,11 @@ import binascii
 import hashlib
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import tempfile
@@ -40,6 +42,23 @@ EXECUTOR_IDS = frozenset({"codex", "opencode", "claude_code", "cline", "goose", 
 EXECUTOR_TEST_MARKER = "MELO_EXECUTOR_PROBE_OK"
 EXECUTOR_TEST_FILE = "melo_executor_probe.txt"
 EXECUTOR_TEST_WARNING = "A prova executa uma chamada real e pode consumir tokens do provedor."
+CODEX_MAX_RUNTIME_SECONDS = 7_200.0
+CODEX_IDLE_WARNING_SECONDS = 600.0
+CODEX_IDLE_TIMEOUT_SECONDS = 1_800.0
+CODEX_PROCESS_EXIT_TIMEOUT_SECONDS = 10.0
+CANONICAL_PRODUCTION_PATH = "Electron/React → Web API → CognitiveAssistant/Agnes → MissionBroker → native CLI executors"
+EXPERIMENTAL_PATH = "MissionStore/ExecutorCoordinator/GovernanceKernel preservado; não é o caminho produtivo atual"
+NATIVE_RESUME_EXECUTORS = frozenset({"opencode", "claude_code", "cline", "goose"})
+CANCELLATION_NONE = "NONE"
+CANCELLATION_REQUESTED = "REQUESTED"
+CANCELLATION_CONFIRMED = "CONFIRMED"
+CANCELLATION_UNKNOWN = "UNKNOWN"
+RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
+ACTIVITY_QUEUED = "QUEUED"
+ACTIVITY_ACTIVE = "ACTIVE"
+ACTIVITY_WAITING = "WAITING"
+ACTIVITY_STALLED = "STALLED"
+ACTIVITY_FINISHED = "FINISHED"
 EXECUTOR_CAPABILITIES = {
     "codex": ("desenvolvimento geral", "edição e testes locais", "missões de implementação"),
     "opencode": ("desenvolvimento", "Skills, plugins e MCP nativos", "integrações técnicas"),
@@ -49,6 +68,28 @@ EXECUTOR_CAPABILITIES = {
     "goose": ("pesquisa e investigação",),
 }
 LEARNED_KINDS = {"knowledge", "skill", "tool", "procedure", "connector", "capability"}
+ARTIFACT_EXCLUDED_DIR_NAMES = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "bower_components", ".pnpm", "vendor",
+    ".venv", "venv", "env", "site-packages", "dependencies", "__pycache__",
+    ".cache", "cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+})
+ARTIFACT_DELIVERY_METADATA_NAMES = frozenset({
+    "publish_log.json",
+    "final_review.json",
+    "render_report.json",
+    "checkpoint_publish.json",
+    "checkpoint_compose.json",
+    "delivery.json",
+    "deliverables.json",
+})
+ARTIFACT_DELIVERY_PATH_KEYS = frozenset({
+    "export_path",
+    "output_path",
+    "final_output_path",
+    "deliverable_path",
+    "final_artifact_path",
+    "artifact_path",
+})
 
 
 class MissionBroker:
@@ -102,6 +143,7 @@ class MissionBroker:
         self._command_version_cache: dict[str, str | None] = {}
         self._lock = threading.RLock()
         self._workers: dict[str, threading.Thread] = {}
+        self._active_executions: dict[str, Any] = {}
         self._executor_test_workers: dict[str, threading.Thread] = {}
         self.quality_evaluator: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None
         self.failure_diagnoser: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None
@@ -113,6 +155,7 @@ class MissionBroker:
             CREATE TABLE IF NOT EXISTS missions (
                 mission_id TEXT PRIMARY KEY,
                 objective TEXT NOT NULL,
+                original_request TEXT,
                 workspace TEXT NOT NULL,
                 executor TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -134,12 +177,23 @@ class MissionBroker:
                 quality_json TEXT,
                 preflight_json TEXT,
                 diagnosis_json TEXT,
-                recovery_json TEXT
+                recovery_json TEXT,
+                cancellation_status TEXT NOT NULL DEFAULT 'NONE',
+                cancel_requested_at TEXT,
+                cancel_confirmed_at TEXT,
+                last_proven_state TEXT,
+                last_activity_at TEXT,
+                activity_state TEXT,
+                activity_reason TEXT,
+                native_provider TEXT,
+                native_model TEXT,
+                native_version TEXT
             )
             """
         )
         mission_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(missions)").fetchall()}
         for column, definition in (
+            ("original_request", "TEXT"),
             ("selection_mode", "TEXT"),
             ("selection_reason", "TEXT"),
             ("quality_status", "TEXT"),
@@ -151,6 +205,16 @@ class MissionBroker:
             ("preflight_json", "TEXT"),
             ("diagnosis_json", "TEXT"),
             ("recovery_json", "TEXT"),
+            ("cancellation_status", "TEXT NOT NULL DEFAULT 'NONE'"),
+            ("cancel_requested_at", "TEXT"),
+            ("cancel_confirmed_at", "TEXT"),
+            ("last_proven_state", "TEXT"),
+            ("last_activity_at", "TEXT"),
+            ("activity_state", "TEXT"),
+            ("activity_reason", "TEXT"),
+            ("native_provider", "TEXT"),
+            ("native_model", "TEXT"),
+            ("native_version", "TEXT"),
         ):
             if column not in mission_columns:
                 self.connection.execute(f"ALTER TABLE missions ADD COLUMN {column} {definition}")
@@ -281,10 +345,456 @@ class MissionBroker:
         self.connection.commit()
         self._load_executor_paths()
         self._load_executor_configurations()
+        self._initialize_operational_traceability()
+        self._recover_interrupted_missions()
 
     def close(self) -> None:
         with self._lock:
             self.connection.close()
+
+    def _initialize_operational_traceability(self) -> None:
+        """Persist the canonical path in the existing state mechanism.
+
+        This is deliberately kept in cognitive_settings: it is already part of
+        the production SQLite and is not a new catalog, database or governance
+        layer.
+        """
+        defaults = {
+            "architecture.canonical_path": CANONICAL_PRODUCTION_PATH,
+            "architecture.experimental_path": EXPERIMENTAL_PATH,
+            "architecture.executor_classification": json.dumps({
+                "codex": {"classification": "operational", "mode": "automatic"},
+                "claude_code": {"classification": "operational", "mode": "automatic"},
+                "opencode": {"classification": "operational", "mode": "automatic"},
+                "goose": {"classification": "operational", "mode": "manual"},
+                "hermes": {"classification": "experimental", "mode": "manual"},
+                "cline": {"classification": "failed_latest_validation", "mode": "excluded_automatic"},
+            }, ensure_ascii=False, sort_keys=True),
+            "architecture.executor_limitations": "Cline falhou na última validação por timeout do hub nativo; custos não informados permanecem desconhecidos; Goose e Hermes não entram na seleção automática.",
+            "mission.executors-001.status": "NOT_TRACKED",
+            "mission.executors-001.note": "Identificador histórico não localizado; nenhuma missão retrospectiva foi criada.",
+        }
+        for key, value in defaults.items():
+            if self.cognitive_setting(key) is None:
+                self.set_cognitive_setting(key, value)
+
+    def _recover_interrupted_missions(self) -> None:
+        """Reconcile broker-owned active rows after a process restart.
+
+        The broker never kills an orphan process it did not register in this
+        process. Such a row is made explicit and requires an owner-selected
+        recovery strategy.
+        """
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT * FROM missions WHERE status IN ('RUNNING', 'EVALUATING', 'CORRECTING', 'CANCEL_REQUESTED')"
+            ).fetchall()
+        for row in rows:
+            mission = dict(row)
+            previous = str(mission.get("last_proven_state") or mission.get("status") or "UNKNOWN")
+            pid = mission.get("process_pid")
+            pid_alive = self._pid_is_alive(pid)
+            recovery = {}
+            raw = mission.get("recovery_json")
+            if raw:
+                try:
+                    recovery = json.loads(raw)
+                except (TypeError, json.JSONDecodeError):
+                    recovery = {}
+            recovery.update({
+                "status": "required",
+                "kind": "unknown",
+                "reason": "O broker foi reiniciado antes de confirmar o estado nativo da missão.",
+                "previous_state": previous,
+                "last_proven_state": previous,
+                "process_pid": pid,
+                "process_alive": pid_alive,
+                "native_resume_available": str(mission.get("executor")) in NATIVE_RESUME_EXECUTORS and bool(mission.get("native_session_id")),
+                "automatic_retry": False,
+            })
+            fields: dict[str, Any] = {
+                "status": RECOVERY_REQUIRED,
+                "last_proven_state": previous,
+                "recovery_json": json.dumps(recovery, ensure_ascii=False),
+                "error": "Resultado da execução interrompida é desconhecido; escolha uma estratégia explícita de recuperação.",
+                "ended_at": self._now(),
+                "activity_state": ACTIVITY_STALLED,
+                "activity_reason": "O broker foi reiniciado sem confirmação do estado nativo da missão.",
+            }
+            if str(mission.get("status")) == "CANCEL_REQUESTED":
+                fields["cancellation_status"] = CANCELLATION_UNKNOWN
+            self._update(str(mission["mission_id"]), **fields)
+            self._append_operational_event(
+                str(mission["mission_id"]),
+                "mission.recovery_required",
+                recovery,
+            )
+
+    @staticmethod
+    def _pid_is_alive(pid: Any) -> bool:
+        try:
+            value = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if value <= 0:
+            return False
+        try:
+            os.kill(value, 0)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    @staticmethod
+    def _terminate_owned_process(process: Any, *, force: bool = False) -> None:
+        """Terminate only the process tree rooted at a broker-owned PID."""
+        try:
+            pid = int(process.pid)
+        except (AttributeError, TypeError, ValueError):
+            pid = 0
+        if pid <= 0:
+            terminator = getattr(process, "kill" if force else "terminate", None)
+            if callable(terminator):
+                terminator()
+            return
+        try:
+            if process.poll() is not None:
+                return
+        except (AttributeError, OSError):
+            pass
+        if os.name == "nt":
+            command = ["taskkill", "/PID", str(pid), "/T"]
+            if force:
+                command.append("/F")
+            try:
+                # /PID /T scopes the operation to this mission's owned tree;
+                # no unrelated process is enumerated or selected.
+                subprocess.run(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=CODEX_PROCESS_EXIT_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            if process.poll() is None:
+                terminator = getattr(process, "kill" if force else "terminate", None)
+                if callable(terminator):
+                    terminator()
+        except (AttributeError, OSError, ProcessLookupError):
+            pass
+
+    @staticmethod
+    def _annotate_event_line(line: str, received_at: str) -> str:
+        raw = line.rstrip("\r\n")
+        try:
+            value: Any = json.loads(raw)
+        except json.JSONDecodeError:
+            value = {"type": "raw", "raw": raw}
+        if not isinstance(value, dict):
+            value = {"type": "json", "value": value}
+        value.setdefault("melo_received_at", received_at)
+        return json.dumps(value, ensure_ascii=False)
+
+    @staticmethod
+    def _native_identity(payload: Any) -> dict[str, str]:
+        aliases = {
+            "native_provider": {"provider", "provider_name", "providername", "provider_id"},
+            "native_model": {"model", "model_name", "modelname"},
+            "native_version": {"version", "cli_version", "cliversion", "executor_version", "executorversion"},
+        }
+        found: dict[str, str] = {}
+
+        def visit(value: Any, depth: int = 0) -> None:
+            if depth > 4 or len(found) == len(aliases):
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    normalized = str(key).replace("-", "_").casefold()
+                    for target, accepted in aliases.items():
+                        if target not in found and normalized in accepted and isinstance(item, (str, int, float)):
+                            text = str(item).strip()
+                            if text:
+                                found[target] = text[:160]
+                    if isinstance(item, (dict, list)):
+                        visit(item, depth + 1)
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item, depth + 1)
+
+        visit(payload)
+        return found
+
+    @staticmethod
+    def _codex_timeout_reason(elapsed_seconds: float, idle_seconds: float, *, max_runtime: float = CODEX_MAX_RUNTIME_SECONDS, idle_timeout: float = CODEX_IDLE_TIMEOUT_SECONDS) -> str | None:
+        if idle_seconds >= idle_timeout:
+            return "idle"
+        if elapsed_seconds >= max_runtime:
+            return "maximum"
+        return None
+
+    def _persist_event(self, mission_id: str, event_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+        received_at = self._now()
+        annotated = dict(payload)
+        annotated.setdefault("melo_received_at", received_at)
+        line = json.dumps(annotated, ensure_ascii=False)
+        with event_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        self._record_event(mission_id, line, received_at=received_at)
+        return annotated
+
+    def _register_execution(self, mission_id: str, runtime: Any) -> None:
+        with self._lock:
+            self._active_executions[mission_id] = runtime
+
+    def _unregister_execution(self, mission_id: str) -> None:
+        with self._lock:
+            self._active_executions.pop(mission_id, None)
+
+    def _runtime_is_alive(self, runtime: Any) -> bool:
+        process = getattr(runtime, "process", None)
+        if process is not None:
+            try:
+                return process.poll() is None
+            except (AttributeError, OSError):
+                return False
+        return not bool(getattr(runtime, "cancelled", False))
+
+    def _cancellation_requested(self, mission_id: str) -> bool:
+        mission = self.show(mission_id)
+        return mission.get("status") in {"CANCEL_REQUESTED", "CANCELLED"} or mission.get("cancellation_status") in {
+            CANCELLATION_REQUESTED,
+            CANCELLATION_CONFIRMED,
+            CANCELLATION_UNKNOWN,
+        }
+
+    def _append_operational_event(self, mission_id: str, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        mission = self.show(mission_id)
+        path = Path(mission["event_log"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        event = {"type": event_type, "mission_id": mission_id, "at": self._now(), **(payload or {})}
+        with self._lock:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+            self._record_event(mission_id, json.dumps(event, ensure_ascii=False), received_at=event["at"], activity=False)
+
+    def _cancel_pending_capability_requests(self, mission_id: str) -> None:
+        now = self._now()
+        with self._lock:
+            self.connection.execute(
+                "UPDATE capability_requests SET status='REJECTED', decision_note=?, decided_at=? WHERE mission_id=? AND status='PENDING'",
+                ("Missão cancelada antes da autorização; nenhuma operação será aprovada.", now, mission_id),
+            )
+            self.connection.commit()
+
+    def _cancel_result_json(self, mission_id: str) -> str | None:
+        with self._lock:
+            row = self.connection.execute("SELECT result_json FROM missions WHERE mission_id=?", (mission_id,)).fetchone()
+        if not row or not row["result_json"]:
+            return None
+        try:
+            result = json.loads(row["result_json"])
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if isinstance(result, dict):
+            result["status"] = "CANCELLED"
+            result["cancellation_status"] = CANCELLATION_CONFIRMED
+            return json.dumps(result, ensure_ascii=False)
+        return None
+
+    def _confirm_cancellation(self, mission_id: str, reason: str = "Cancelamento confirmado pelo executor nativo.") -> dict[str, Any]:
+        mission = self.show(mission_id)
+        if mission.get("status") == "CANCELLED" and mission.get("cancellation_status") == CANCELLATION_CONFIRMED:
+            return mission
+        result_json = self._cancel_result_json(mission_id)
+        fields: dict[str, Any] = {
+            "status": "CANCELLED",
+            "cancellation_status": CANCELLATION_CONFIRMED,
+            "cancel_confirmed_at": mission.get("cancel_confirmed_at") or self._now(),
+            "ended_at": mission.get("ended_at") or self._now(),
+            "quality_status": None,
+            "error": reason,
+            "activity_state": ACTIVITY_FINISHED,
+            "activity_reason": "Cancelamento confirmado; artefatos e eventos preservados.",
+        }
+        if result_json is not None:
+            fields["result_json"] = result_json
+        self._update(mission_id, **fields)
+        self._cancel_pending_capability_requests(mission_id)
+        self._append_operational_event(
+            mission_id,
+            "mission.cancel_confirmed",
+            {"reason": reason, "preserved_artifacts": True, "preserved_event_log": True},
+        )
+        return self.show(mission_id)
+
+    def _maybe_confirm_cancellation(self, mission_id: str) -> dict[str, Any]:
+        mission = self.show(mission_id)
+        if mission.get("status") != "CANCEL_REQUESTED":
+            return mission
+        with self._lock:
+            worker = self._workers.get(mission_id)
+            runtime = self._active_executions.get(mission_id)
+        worker_alive = bool(worker and worker.is_alive() and worker is not threading.current_thread())
+        runtime_alive = self._runtime_is_alive(runtime) if runtime is not None else False
+        pid_alive = self._pid_is_alive(mission.get("process_pid"))
+        if worker_alive or runtime_alive or pid_alive:
+            return mission
+        return self._confirm_cancellation(mission_id)
+
+    def cancel_mission(self, mission_id: str) -> dict[str, Any]:
+        """Request idempotent cancellation of only this mission's execution."""
+        mission = self.show(mission_id)
+        status = str(mission.get("status"))
+        if status in {"COMPLETED", "FAILED", RECOVERY_REQUIRED}:
+            return mission
+        if status == "CANCELLED":
+            return mission
+        if status == "CANCEL_REQUESTED":
+            return self._maybe_confirm_cancellation(mission_id)
+        now = self._now()
+        with self._lock:
+            current = self.connection.execute(
+                "SELECT status, cancellation_status, cancel_requested_at, process_pid FROM missions WHERE mission_id=?",
+                (mission_id,),
+            ).fetchone()
+            if current is None:
+                raise KeyError(f"mission not found: {mission_id}")
+            if current["status"] == "CANCELLED":
+                return self.show(mission_id)
+            runtime = self._active_executions.get(mission_id)
+            worker = self._workers.get(mission_id)
+        if status in {"QUEUED", "WAITING_AUTHORIZATION"}:
+            self._update(
+                mission_id,
+                status="CANCELLED",
+                cancellation_status=CANCELLATION_CONFIRMED,
+                cancel_requested_at=mission.get("cancel_requested_at") or now,
+                cancel_confirmed_at=now,
+                last_proven_state=status,
+                ended_at=now,
+                error="Missão cancelada antes do despacho; nenhum novo ciclo será iniciado.",
+                activity_state=ACTIVITY_FINISHED,
+                activity_reason="Cancelada antes do despacho.",
+            )
+            self._cancel_pending_capability_requests(mission_id)
+            self._append_operational_event(
+                mission_id,
+                "mission.cancel_requested",
+                {"previous_state": status, "dispatch_prevented": True, "idempotent": True},
+            )
+            self._append_operational_event(
+                mission_id,
+                "mission.cancel_confirmed",
+                {"requested_state": status, "dispatch_prevented": True, "preserved_artifacts": True},
+            )
+            return self.show(mission_id)
+
+        previous_state = str(mission.get("last_proven_state") or status)
+        self._update(
+            mission_id,
+            status="CANCEL_REQUESTED",
+            cancellation_status=CANCELLATION_REQUESTED,
+            cancel_requested_at=mission.get("cancel_requested_at") or now,
+            last_proven_state=previous_state,
+            error="Cancelamento solicitado; aguardando confirmação do executor nativo.",
+        )
+        self._cancel_pending_capability_requests(mission_id)
+        self._append_operational_event(
+            mission_id,
+            "mission.cancel_requested",
+            {"previous_state": previous_state, "executor": mission.get("executor"), "idempotent": True},
+        )
+        if runtime is not None:
+            try:
+                cancel = getattr(runtime, "cancel", None)
+                if callable(cancel):
+                    cancel()
+                else:
+                    process = getattr(runtime, "process", None)
+                    if process is not None and process.poll() is None:
+                        process.terminate()
+            except Exception as exc:
+                if self._runtime_is_alive(runtime):
+                    self._update(mission_id, error=f"Cancelamento nativo não confirmado: {type(exc).__name__}: {exc}")
+        elif worker and worker.is_alive():
+            # The worker may be between status persistence and adapter registration.
+            pass
+        elif self._pid_is_alive(mission.get("process_pid")):
+            self._mark_recovery_required(mission_id, reason="PID persistido continua vivo após reinício; não foi encerrado por segurança.", cancellation_unknown=True)
+            return self.show(mission_id)
+        return self._maybe_confirm_cancellation(mission_id)
+
+    def _mark_recovery_required(self, mission_id: str, *, reason: str, cancellation_unknown: bool = False) -> dict[str, Any]:
+        mission = self.show(mission_id)
+        recovery = mission.get("recovery") if isinstance(mission.get("recovery"), dict) else {}
+        recovery = {
+            **recovery,
+            "status": "required",
+            "kind": "unknown",
+            "reason": reason,
+            "previous_state": mission.get("last_proven_state") or mission.get("status"),
+            "process_pid": mission.get("process_pid"),
+            "process_alive": self._pid_is_alive(mission.get("process_pid")),
+            "native_resume_available": mission.get("executor") in NATIVE_RESUME_EXECUTORS and bool(mission.get("native_session_id")),
+            "automatic_retry": False,
+        }
+        self._update(
+            mission_id,
+            status=RECOVERY_REQUIRED,
+            cancellation_status=CANCELLATION_UNKNOWN if cancellation_unknown else mission.get("cancellation_status") or CANCELLATION_NONE,
+            recovery_json=json.dumps(recovery, ensure_ascii=False),
+            ended_at=self._now(),
+            error=reason,
+            activity_state=ACTIVITY_STALLED,
+            activity_reason=reason,
+        )
+        self._append_operational_event(mission_id, "mission.recovery_required", recovery)
+        return self.show(mission_id)
+
+    def recover_mission(self, mission_id: str, strategy: str, *, confirm_unknown: bool = False) -> dict[str, Any]:
+        strategy = str(strategy or "").strip().lower()
+        if strategy not in {"native_resume", "retry"}:
+            raise ValueError("estratégia de recuperação inválida")
+        mission = self.show(mission_id)
+        if mission.get("status") != RECOVERY_REQUIRED:
+            raise ValueError("a missão não está aguardando recuperação explícita")
+        if self._pid_is_alive(mission.get("process_pid")):
+            raise ValueError("o processo nativo anterior ainda está vivo; o broker não iniciará uma duplicata")
+        recovery = mission.get("recovery") if isinstance(mission.get("recovery"), dict) else {}
+        if not confirm_unknown:
+            raise ValueError("o resultado anterior é desconhecido; confirme explicitamente a possibilidade de nova execução")
+        if strategy == "native_resume":
+            if mission.get("executor") not in NATIVE_RESUME_EXECUTORS or not mission.get("native_session_id"):
+                raise ValueError("este executor não oferece uma sessão nativa retomável comprovada")
+        decision = {
+            "strategy": strategy,
+            "confirmed_unknown": True,
+            "at": self._now(),
+            "previous_state": mission.get("last_proven_state") or recovery.get("previous_state"),
+            "native_resume": strategy == "native_resume",
+        }
+        recovery = {**recovery, "status": "planned", "decision": decision, "automatic_retry": False}
+        self._update(
+            mission_id,
+            status="QUEUED",
+            cancellation_status=CANCELLATION_NONE,
+            cancel_requested_at=None,
+            cancel_confirmed_at=None,
+            ended_at=None,
+            error=None,
+            quality_status=None,
+            quality_reason=None,
+            quality_correction=None,
+            quality_json=None,
+            recovery_json=json.dumps(recovery, ensure_ascii=False),
+            activity_state=ACTIVITY_QUEUED,
+            activity_reason="Recuperação explícita registrada; aguardando novo despacho.",
+            last_activity_at=self._now(),
+        )
+        self._append_operational_event(mission_id, "mission.recovery_decided", decision)
+        return self.start_async(mission_id)
 
     def _load_executor_paths(self) -> None:
         with self._lock:
@@ -899,9 +1409,13 @@ class MissionBroker:
         selection_mode: str | None = None,
         selection_reason: str | None = None,
         preflight: dict[str, Any] | None = None,
+        original_request: str | None = None,
     ) -> dict[str, Any]:
         if not objective.strip():
             raise ValueError("mission objective cannot be empty")
+        original_request = str(original_request if original_request is not None else objective)
+        if not original_request.strip():
+            original_request = objective
         executor = executor or self.default_executor()
         self._validate_executor(executor)
         mission_id = f"mission_{uuid.uuid4().hex[:16]}"
@@ -913,10 +1427,11 @@ class MissionBroker:
         selection_mode = str(selection_mode or "manual").strip()[:40]
         selection_reason = str(selection_reason or "").strip()[:2_000]
         preflight_json = json.dumps(preflight, ensure_ascii=False) if isinstance(preflight, dict) else None
+        queued_at = self._now()
         with self._lock:
             self.connection.execute(
-                "INSERT INTO missions(mission_id, objective, workspace, executor, status, event_log, selection_mode, selection_reason, preflight_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (mission_id, objective, str(mission_workspace), executor, "QUEUED", str(event_log), selection_mode, selection_reason, preflight_json),
+                "INSERT INTO missions(mission_id, objective, original_request, workspace, executor, status, event_log, selection_mode, selection_reason, preflight_json, last_activity_at, activity_state, activity_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (mission_id, objective, original_request, str(mission_workspace), executor, "QUEUED", str(event_log), selection_mode, selection_reason, preflight_json, queued_at, ACTIVITY_QUEUED, "Missão recebida; aguardando despacho."),
             )
             self.connection.commit()
         return self.show(mission_id)
@@ -930,11 +1445,46 @@ class MissionBroker:
         return shutil.which(command) is not None
 
     @staticmethod
-    def _artifact_snapshot(workspace: Path) -> dict[str, tuple[int, int]]:
-        snapshot: dict[str, tuple[int, int]] = {}
-        for path in workspace.rglob("*"):
-            if not path.is_file() or ".git" in path.parts:
+    def _is_reparse_point(path: Path) -> bool:
+        """Reject symlinks and Windows junctions without following them."""
+        try:
+            if path.is_symlink():
+                return True
+            attributes = int(getattr(path.lstat(), "st_file_attributes", 0))
+        except OSError:
+            return True
+        return bool(attributes & int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
+
+    @classmethod
+    def _artifact_paths(cls, workspace: Path):
+        """Yield only pertinent regular files inside the mission workspace."""
+        root = Path(workspace).resolve()
+        pending = [root]
+        while pending:
+            current = pending.pop()
+            try:
+                entries = sorted(current.iterdir(), key=lambda item: item.name.casefold(), reverse=True)
+            except OSError:
                 continue
+            for path in entries:
+                if cls._is_reparse_point(path):
+                    continue
+                try:
+                    resolved = path.resolve()
+                    resolved.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                if path.is_dir():
+                    if path.name.casefold() in ARTIFACT_EXCLUDED_DIR_NAMES:
+                        continue
+                    pending.append(path)
+                elif path.is_file():
+                    yield path
+
+    @classmethod
+    def _artifact_snapshot(cls, workspace: Path) -> dict[str, tuple[int, int]]:
+        snapshot: dict[str, tuple[int, int]] = {}
+        for path in cls._artifact_paths(workspace):
             try:
                 stat = path.stat()
             except OSError:
@@ -1545,8 +2095,12 @@ class MissionBroker:
 
     def create_capability_request(self, mission_id: str, value: dict[str, Any]) -> dict[str, Any]:
         mission = self.show(mission_id)
-        if mission["status"] == "COMPLETED":
-            raise ValueError("a missão já foi entregue")
+        if mission["status"] in {"COMPLETED", "CANCELLED", "CANCEL_REQUESTED", RECOVERY_REQUIRED} or mission.get("cancellation_status") in {
+            CANCELLATION_REQUESTED,
+            CANCELLATION_CONFIRMED,
+            CANCELLATION_UNKNOWN,
+        }:
+            raise ValueError("a missão não pode abrir autorização após cancelamento ou recuperação pendente")
         request = self._normalize_capability_request(value)
         with self._lock:
             existing = self.connection.execute(
@@ -1611,6 +2165,15 @@ class MissionBroker:
             raise ValueError("decisão de autorização inválida")
         note = str(note or "").strip()[:1_000]
         mission = self.show(request["mission_id"])
+        if mission["status"] in {"CANCELLED", "CANCEL_REQUESTED", RECOVERY_REQUIRED} or mission.get("cancellation_status") in {
+            CANCELLATION_REQUESTED,
+            CANCELLATION_CONFIRMED,
+            CANCELLATION_UNKNOWN,
+        }:
+            if decision == "APPROVED":
+                raise ValueError("a missão foi cancelada ou exige recuperação; a autorização não pode ser aprovada")
+            self._cancel_pending_capability_requests(request["mission_id"])
+            raise ValueError("a solicitação foi encerrada pelo cancelamento da missão")
         if decision == "APPROVED" and mission["status"] not in {"WAITING_AUTHORIZATION", "FAILED"}:
             raise ValueError("a missão não está aguardando autorização")
         now = self._now()
@@ -1672,6 +2235,42 @@ class MissionBroker:
                 (key, value),
             )
             self.connection.commit()
+
+    def operational_traceability(self) -> dict[str, Any]:
+        """Return the current canonical path and executor policy evidence."""
+        persisted = {
+            key: self.cognitive_setting(key)
+            for key in (
+                "architecture.canonical_path",
+                "architecture.experimental_path",
+                "architecture.executor_classification",
+                "architecture.executor_limitations",
+                "mission.executors-001.status",
+                "mission.executors-001.note",
+            )
+        }
+        cards = {str(item["id"]): item for item in self.available_executors()}
+        try:
+            policy = json.loads(persisted.get("architecture.executor_classification") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            policy = {}
+        if not isinstance(policy, dict):
+            policy = {}
+        for executor, item in policy.items():
+            card = cards.get(executor, {})
+            item["validation_status"] = card.get("validation_status", "not_tested")
+            item["last_validation"] = card.get("last_validation")
+            item["available_now"] = bool(card.get("available"))
+        return {
+            "canonical_path": persisted.get("architecture.canonical_path") or CANONICAL_PRODUCTION_PATH,
+            "preserved_experimental_path": persisted.get("architecture.experimental_path") or EXPERIMENTAL_PATH,
+            "real_limitations": persisted.get("architecture.executor_limitations") or "Limitações não registradas.",
+            "executor_classification": policy,
+            "historical_executors_001": {
+                "status": persisted.get("mission.executors-001.status") or "NOT_TRACKED",
+                "note": persisted.get("mission.executors-001.note") or "Identificador histórico não localizado; nenhuma missão retrospectiva foi criada.",
+            },
+        }
 
     def cognitive_memories(self, limit: int = 100) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 200))
@@ -1804,6 +2403,12 @@ class MissionBroker:
         supersedes: list[str] | None = None,
     ) -> dict[str, Any]:
         mission = self.show(mission_id)
+        if mission.get("status") in {"CANCELLED", "CANCEL_REQUESTED", RECOVERY_REQUIRED} or mission.get("cancellation_status") in {
+            CANCELLATION_REQUESTED,
+            CANCELLATION_CONFIRMED,
+            CANCELLATION_UNKNOWN,
+        }:
+            raise ValueError("missões canceladas ou em recuperação não podem gerar aprendizado")
         if mission.get("quality_status") != "APPROVED":
             raise ValueError("somente entregas aprovadas podem ser incorporadas")
         title = title.strip()[:200]
@@ -1970,22 +2575,104 @@ class MissionBroker:
             except json.JSONDecodeError:
                 payload = {"raw": line}
                 event_type = "raw"
-            records.append({"sequence": sequence, "type": event_type, "payload": payload})
+            received_at = payload.get("melo_received_at") or payload.get("at") if isinstance(payload, dict) else None
+            records.append({"sequence": sequence, "type": event_type, "at": received_at, "payload": payload})
         return records
+
+    @staticmethod
+    def _safe_delivery_metadata(value: Any) -> dict[str, Any]:
+        """Keep only small, non-sensitive scalar media facts from declarations."""
+        if not isinstance(value, dict):
+            return {}
+        allowed = {
+            "format", "format_name", "codec", "video_codec", "audio_codec",
+            "resolution", "width", "height", "fps", "duration_seconds",
+            "sample_rate", "channels", "bit_rate", "platform_target",
+        }
+        metadata: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).casefold() not in allowed:
+                continue
+            if isinstance(item, (str, int, float, bool)) and not isinstance(item, bytes):
+                metadata[str(key)] = item
+        return metadata
+
+    @classmethod
+    def _delivery_declarations(cls, workspace: Path) -> dict[str, dict[str, Any]]:
+        """Read explicit final-output declarations without guessing from extensions."""
+        root = Path(workspace).resolve()
+        declarations: dict[str, dict[str, Any]] = {}
+
+        def register(value: Any, source: str, context: Any, base_dir: Path) -> None:
+            if not isinstance(value, str) or not value.strip():
+                return
+            normalized = value.strip().replace("\\", "/")
+            candidate = Path(normalized)
+            try:
+                resolved = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                return
+            if not resolved.is_file():
+                return
+            relative = resolved.relative_to(root).as_posix()
+            entry = declarations.setdefault(relative, {"delivery_evidence": set(), "metadata": {}})
+            entry["delivery_evidence"].add(source)
+            entry["metadata"].update(cls._safe_delivery_metadata(context))
+
+        def visit(node: Any, source_name: str, source_label: str, base_dir: Path, context: str = "") -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    key_name = str(key).casefold()
+                    if isinstance(value, str) and key_name in ARTIFACT_DELIVERY_PATH_KEYS:
+                        register(value, f"{source_label}:{key_name}", node, base_dir)
+                    elif isinstance(value, str) and key_name == "path" and context == "outputs":
+                        register(value, f"{source_label}:outputs.path", node, base_dir)
+                    if isinstance(value, (dict, list)):
+                        visit(value, source_name, source_label, base_dir, key_name)
+            elif isinstance(node, list):
+                for item in node:
+                    visit(item, source_name, source_label, base_dir, context)
+
+        for metadata_path in cls._artifact_paths(root):
+            if metadata_path.name.casefold() not in ARTIFACT_DELIVERY_METADATA_NAMES:
+                continue
+            try:
+                payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            source_name = metadata_path.name.casefold()
+            source_label = metadata_path.relative_to(root).as_posix()
+            base_dir = metadata_path.parent.parent if metadata_path.parent.name.casefold() == "artifacts" else metadata_path.parent
+            visit(payload, source_name, source_label, base_dir)
+
+        for entry in declarations.values():
+            entry["delivery_evidence"] = sorted(entry["delivery_evidence"])
+        return declarations
+
+    @staticmethod
+    def _artifact_previewable(mime: str) -> bool:
+        return mime.startswith(("video/", "audio/", "image/", "text/")) or mime == "application/pdf"
 
     def artifacts(self, mission_id: str) -> list[dict[str, Any]]:
         workspace = self.authorized_workspace(mission_id)
+        declarations = self._delivery_declarations(workspace)
         artifacts = []
-        for path in sorted(workspace.rglob("*")):
-            if not path.is_file() or ".git" in path.parts:
-                continue
+        for path in sorted(self._artifact_paths(workspace), key=lambda item: item.relative_to(workspace).as_posix()):
             relative = path.relative_to(workspace).as_posix()
             mime, _ = mimetypes.guess_type(path.name)
+            declaration = declarations.get(relative, {})
             artifacts.append({
                 "path": relative,
                 "location": str(path),
                 "size": path.stat().st_size,
                 "mime": mime or "application/octet-stream",
+                "role": "primary" if declaration else "supporting",
+                "is_primary": bool(declaration),
+                "previewable": self._artifact_previewable(mime or "application/octet-stream"),
+                "download_name": path.name,
+                "delivery_evidence": declaration.get("delivery_evidence", []),
+                "metadata": declaration.get("metadata", {}),
             })
         return artifacts
 
@@ -2125,6 +2812,39 @@ class MissionBroker:
             pass
         return payloads
 
+    @staticmethod
+    def _codex_assistant_text(events: list[dict[str, Any]]) -> str:
+        """Extract a final assistant message when Codex emitted it in JSON."""
+        messages: list[str] = []
+        for event in events:
+            if str(event.get("type", "")).casefold() != "item.completed":
+                continue
+            item = event.get("item")
+            if not isinstance(item, dict) or str(item.get("type", "")).casefold() != "agent_message":
+                continue
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                messages.append(text.strip())
+        return messages[-1] if messages else ""
+
+    @staticmethod
+    def _codex_completion_observed(events: list[dict[str, Any]]) -> bool:
+        return any(str(event.get("type", "")).casefold() == "turn.completed" for event in events)
+
+    @staticmethod
+    def _codex_native_error(events: list[dict[str, Any]]) -> str | None:
+        for event in reversed(events):
+            if str(event.get("type", "")).casefold() == "error":
+                message = event.get("message")
+                if isinstance(message, str) and message.strip():
+                    return message.strip()[:2_000]
+            item = event.get("item")
+            if isinstance(item, dict) and str(item.get("type", "")).casefold() == "error":
+                message = item.get("message")
+                if isinstance(message, str) and message.strip():
+                    return message.strip()[:2_000]
+        return None
+
     @classmethod
     def _usage_candidate(cls, value: Any) -> dict[str, Any] | None:
         if isinstance(value, dict):
@@ -2233,7 +2953,11 @@ class MissionBroker:
 
     def start_async(self, mission_id: str, additional_dirs: list[Path] | None = None) -> dict[str, Any]:
         mission = self.show(mission_id)
-        if mission["status"] not in {"QUEUED", "FAILED", "CORRECTING"}:
+        if mission["status"] not in {"QUEUED", "FAILED", "CORRECTING"} or mission.get("cancellation_status") in {
+            CANCELLATION_REQUESTED,
+            CANCELLATION_CONFIRMED,
+            CANCELLATION_UNKNOWN,
+        }:
             return mission
         additional_dirs = self.authorized_project_directories(additional_dirs)
         with self._lock:
@@ -2263,6 +2987,8 @@ class MissionBroker:
         finally:
             with self._lock:
                 self._workers.pop(mission_id, None)
+            self._unregister_execution(mission_id)
+            self._maybe_confirm_cancellation(mission_id)
 
     @staticmethod
     def _normalize_diagnosis(value: Any, phase: str) -> dict[str, Any]:
@@ -2466,10 +3192,16 @@ class MissionBroker:
     def _run_with_quality(self, mission_id: str, additional_dirs: list[Path] | None = None) -> dict[str, Any]:
         additional_dirs = list(additional_dirs or [])
         for cycle in range(3):
+            if self._cancellation_requested(mission_id):
+                return self._maybe_confirm_cancellation(mission_id)
             result = self.run(mission_id, additional_dirs)
+            if result.get("status") in {"CANCELLED", "CANCEL_REQUESTED", RECOVERY_REQUIRED} or self._cancellation_requested(mission_id):
+                return self._maybe_confirm_cancellation(mission_id)
             if result["status"] != "COMPLETED":
                 if self.failure_diagnoser is None:
                     return result
+                if self._cancellation_requested(mission_id):
+                    return self._maybe_confirm_cancellation(mission_id)
                 diagnosis = self.diagnose_failure(mission_id, "execution")
                 if cycle == 2:
                     limitation = str(diagnosis.get("limitation") or diagnosis.get("cause") or "a execução não pôde ser concluída")[:2_000]
@@ -2494,7 +3226,11 @@ class MissionBroker:
                 continue
             if not self.quality_evaluator:
                 return result
+            if self._cancellation_requested(mission_id):
+                return self._maybe_confirm_cancellation(mission_id)
             reviewed = self.evaluate_quality(mission_id)
+            if reviewed.get("status") in {"CANCELLED", "CANCEL_REQUESTED", RECOVERY_REQUIRED} or self._cancellation_requested(mission_id):
+                return self._maybe_confirm_cancellation(mission_id)
             if reviewed.get("quality_status") != "REJECTED" or cycle == 2:
                 return reviewed
             correction = str(reviewed.get("quality_correction") or reviewed.get("quality_reason") or "corrija as deficiências identificadas").strip()
@@ -2552,9 +3288,13 @@ class MissionBroker:
 
     def evaluate_quality(self, mission_id: str, feedback: str = "") -> dict[str, Any]:
         mission = self.show(mission_id)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
         if not self.quality_evaluator:
             return mission
         artifacts = self.artifacts(mission_id)
+        attempt_id = f"quality_{uuid.uuid4().hex[:16]}"
+        status_before = str(mission.get("status") or "UNKNOWN")
         self._update(
             mission_id,
             status="EVALUATING",
@@ -2563,10 +3303,27 @@ class MissionBroker:
             quality_correction=None,
             error=None,
         )
+        self._append_operational_event(
+            mission_id,
+            "mission.quality_evaluation_started",
+            {
+                "attempt_id": attempt_id,
+                "status_before": status_before,
+                "artifact_count": len(artifacts),
+                "re_evaluation": status_before in {"FAILED", "COMPLETED"},
+            },
+        )
         try:
             review = self.quality_evaluator(mission, artifacts, feedback or str(mission.get("quality_feedback") or ""))
         except Exception as exc:
+            if self._cancellation_requested(mission_id):
+                return self._maybe_confirm_cancellation(mission_id)
             message = f"{type(exc).__name__}: {exc}"
+            self._append_operational_event(
+                mission_id,
+                "mission.quality_evaluation_finished",
+                {"attempt_id": attempt_id, "result": "unavailable", "error": message[:500]},
+            )
             self._update(
                 mission_id,
                 status="FAILED",
@@ -2577,6 +3334,8 @@ class MissionBroker:
                 ended_at=self._now(),
             )
             return self.show(mission_id)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
         decision = str(review.get("decision", "reject")).strip().lower()
         safe_review = {
             key: review.get(key)
@@ -2588,6 +3347,11 @@ class MissionBroker:
             safe_review["learning"] = learning
         reason = str(review.get("reason") or "A entrega não atende a todos os critérios verificáveis.").strip()[:4_000]
         correction = str(review.get("correction") or "").strip()[:4_000] or None
+        self._append_operational_event(
+            mission_id,
+            "mission.quality_evaluation_finished",
+            {"attempt_id": attempt_id, "result": decision, "artifact_count": len(artifacts)},
+        )
         if decision == "approve":
             self._update(
                 mission_id,
@@ -2646,19 +3410,23 @@ class MissionBroker:
 
     def run(self, mission_id: str, additional_dirs: list[Path] | None = None) -> dict[str, Any]:
         mission = self.show(mission_id)
-        if mission["status"] not in {"QUEUED", "FAILED", "CORRECTING"}:
+        if mission["status"] not in {"QUEUED", "FAILED", "CORRECTING"} or self._cancellation_requested(mission_id):
             return mission
-        if mission["executor"] == "opencode":
-            return self._run_opencode(mission_id, additional_dirs)
-        if mission["executor"] == "claude_code":
-            return self._run_claude_code(mission_id, additional_dirs)
-        if mission["executor"] == "cline":
-            return self._run_cline(mission_id, additional_dirs)
-        if mission["executor"] == "goose":
-            return self._run_goose(mission_id, additional_dirs)
-        if mission["executor"] == "hermes":
-            return self._run_hermes(mission_id, additional_dirs)
-        return self._run_codex(mission_id, additional_dirs)
+        try:
+            if mission["executor"] == "opencode":
+                return self._run_opencode(mission_id, additional_dirs)
+            if mission["executor"] == "claude_code":
+                return self._run_claude_code(mission_id, additional_dirs)
+            if mission["executor"] == "cline":
+                return self._run_cline(mission_id, additional_dirs)
+            if mission["executor"] == "goose":
+                return self._run_goose(mission_id, additional_dirs)
+            if mission["executor"] == "hermes":
+                return self._run_hermes(mission_id, additional_dirs)
+            return self._run_codex(mission_id, additional_dirs)
+        finally:
+            self._unregister_execution(mission_id)
+            self._maybe_confirm_cancellation(mission_id)
 
     def _run_codex(self, mission_id: str, additional_dirs: list[Path] | None = None) -> dict[str, Any]:
         mission = self.show(mission_id)
@@ -2680,9 +3448,24 @@ class MissionBroker:
             for path in sorted(attachment_dir.rglob("*"))
             if path.is_file()
         ] if attachment_dir.exists() else []
-        prompt = self._prompt(mission["objective"], allowed_dirs, attachments, "codex", mission.get("quality_feedback") or "", mission.get("preflight"))
+        prompt = self._prompt(
+            mission["objective"], allowed_dirs, attachments, "codex", mission.get("quality_feedback") or "",
+            mission.get("preflight"), mission.get("original_request"),
+        )
         prompt_path.write_text(prompt, encoding="utf-8")
-        self._update(mission_id, status="RUNNING", started_at=self._now(), quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        started_at = self._now()
+        self._update(
+            mission_id,
+            status="RUNNING",
+            started_at=started_at,
+            last_activity_at=started_at,
+            activity_state=ACTIVITY_ACTIVE,
+            activity_reason="Executor Codex iniciado; aguardando eventos nativos.",
+            quality_status="CORRECTING" if mission.get("quality_cycles") else None,
+            error=None,
+        )
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
 
         command = [
             self.codex_path,
@@ -2710,7 +3493,9 @@ class MissionBroker:
             encoding="utf-8",
             errors="replace",
             env=os.environ.copy(),
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
+        self._register_execution(mission_id, process)
         self._update(mission_id, process_pid=process.pid)
 
         def drain_stderr() -> None:
@@ -2729,22 +3514,142 @@ class MissionBroker:
             pass
 
         event_path.parent.mkdir(parents=True, exist_ok=True)
-        with event_path.open("w", encoding="utf-8") as events:
-            for line in process.stdout:
-                events.write(line)
-                events.flush()
-                self._record_event(mission_id, line)
-        return_code = process.wait()
+        stdout_queue: queue.Queue[object] = queue.Queue()
+        stdout_end = object()
+
+        def drain_stdout() -> None:
+            try:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    stdout_queue.put(line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                stdout_queue.put(stdout_end)
+
+        stdout_thread = threading.Thread(target=drain_stdout, name=f"jarvis-{mission_id}-stdout", daemon=True)
+        stdout_thread.start()
+        timed_out = False
+        cancelled = False
+        timeout_reason: str | None = None
+        last_activity_monotonic = time.monotonic()
+        activity_state = ACTIVITY_ACTIVE
+        with event_path.open("a", encoding="utf-8") as events:
+            max_deadline = time.monotonic() + CODEX_MAX_RUNTIME_SECONDS
+            while True:
+                if self._cancellation_requested(mission_id):
+                    cancelled = True
+                    self._terminate_owned_process(process)
+                    break
+                now_monotonic = time.monotonic()
+                idle_elapsed = now_monotonic - last_activity_monotonic
+                timeout_reason = self._codex_timeout_reason(now_monotonic - started_monotonic, idle_elapsed)
+                if timeout_reason == "idle":
+                    timed_out = True
+                    activity_state = ACTIVITY_STALLED
+                    self._update(
+                        mission_id,
+                        activity_state=activity_state,
+                        activity_reason=f"Nenhum evento nativo recebido por {int(CODEX_IDLE_TIMEOUT_SECONDS)} segundos; execução encerrada como travada.",
+                    )
+                    self._terminate_owned_process(process)
+                    break
+                if timeout_reason == "maximum":
+                    timed_out = True
+                    activity_state = ACTIVITY_STALLED
+                    self._update(
+                        mission_id,
+                        activity_state=activity_state,
+                        activity_reason=f"Limite máximo de {int(CODEX_MAX_RUNTIME_SECONDS)} segundos atingido.",
+                    )
+                    self._terminate_owned_process(process)
+                    break
+                if idle_elapsed >= CODEX_IDLE_WARNING_SECONDS and activity_state == ACTIVITY_ACTIVE:
+                    activity_state = ACTIVITY_WAITING
+                    self._update(
+                        mission_id,
+                        activity_state=activity_state,
+                        activity_reason="Nenhum evento nativo recente; a execução continua dentro do limite de inatividade.",
+                    )
+                try:
+                    item = stdout_queue.get(timeout=min(1.0, max_deadline - now_monotonic, CODEX_IDLE_TIMEOUT_SECONDS - idle_elapsed))
+                except queue.Empty:
+                    continue
+                if item is stdout_end:
+                    if process.poll() is not None:
+                        break
+                    continue
+                line = str(item)
+                received_at = self._now()
+                annotated_line = self._annotate_event_line(line, received_at)
+                with self._lock:
+                    events.write(annotated_line + "\n")
+                    events.flush()
+                    self._record_event(mission_id, annotated_line, received_at=received_at)
+                last_activity_monotonic = time.monotonic()
+                activity_state = ACTIVITY_ACTIVE
+        if process.poll() is None:
+            try:
+                return_code = process.wait(timeout=CODEX_PROCESS_EXIT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                self._terminate_owned_process(process, force=True)
+                try:
+                    return_code = process.wait(timeout=CODEX_PROCESS_EXIT_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    return_code = process.poll()
+                    if return_code is None:
+                        return_code = -9
+        else:
+            return_code = int(process.returncode)
+        stdout_thread.join(timeout=1)
         stderr_thread.join(timeout=5)
-        artifacts = sorted(
-            str(path.relative_to(workspace))
-            for path in workspace.rglob("*")
-            if path.is_file() and ".git" not in path.parts
-        )
+        artifacts = sorted(str(path.relative_to(workspace)) for path in self._artifact_paths(workspace))
         final_message = final_path.read_text(encoding="utf-8") if final_path.exists() else ""
-        status = "COMPLETED" if return_code == 0 and artifacts and final_message.strip() else "FAILED"
-        error = None if status == "COMPLETED" else f"codex exited with code {return_code}"
         event_payloads = self._event_payloads(event_path)
+        completion_observed = self._codex_completion_observed(event_payloads)
+        if not final_message.strip() and completion_observed:
+            final_message = self._codex_assistant_text(event_payloads)
+            if final_message.strip():
+                final_path.write_text(final_message.strip() + "\n", encoding="utf-8")
+        if cancelled or self._cancellation_requested(mission_id):
+            status = "CANCELLED"
+            error = "Codex cancelado antes da confirmação de conclusão."
+            final_activity_state = ACTIVITY_FINISHED
+            final_activity_reason = "Cancelamento confirmado; artefatos e eventos preservados."
+        else:
+            status = "COMPLETED" if return_code == 0 and artifacts and final_message.strip() and completion_observed else "FAILED"
+            if status == "COMPLETED":
+                error = None
+                final_activity_state = ACTIVITY_FINISHED
+                final_activity_reason = "Executor concluiu com evento nativo e entrega verificável."
+            elif timed_out:
+                if timeout_reason == "idle":
+                    error = f"Codex ficou sem emitir eventos por {int(CODEX_IDLE_TIMEOUT_SECONDS)} segundos; execução encerrada como travada."
+                else:
+                    error = f"Codex excedeu o limite máximo de {int(CODEX_MAX_RUNTIME_SECONDS)} segundos."
+                final_activity_state = ACTIVITY_STALLED
+                final_activity_reason = error
+            elif not completion_observed:
+                error = "Codex encerrou sem o evento nativo turn.completed; o artefato isolado não foi aceito como conclusão."
+                final_activity_state = ACTIVITY_FINISHED
+                final_activity_reason = "Executor encerrou sem conclusão nativa verificável."
+            elif not final_message.strip():
+                error = "Codex emitiu conclusão, mas não entregou uma resposta final verificável."
+                final_activity_state = ACTIVITY_FINISHED
+                final_activity_reason = "Executor encerrou sem mensagem final verificável."
+            else:
+                error = f"codex exited with code {return_code}"
+                final_activity_state = ACTIVITY_FINISHED
+                final_activity_reason = "Executor encerrou com falha nativa."
+            native_error = self._codex_native_error(event_payloads)
+            if native_error:
+                error = f"{error}. Causa nativa: {native_error}"
+                final_activity_reason = error
+        native_version = self._cached_command_version("codex", self.codex_path)
+        observed = self.show(mission_id)
+        native_provider = observed.get("native_provider")
+        native_model = observed.get("native_model")
+        last_activity_at = observed.get("last_activity_at")
         result = {
             "mission_id": mission_id,
             "status": status,
@@ -2756,21 +3661,39 @@ class MissionBroker:
             "stderr": str(stderr_path),
             "return_code": return_code,
             "additional_dirs": [str(item) for item in allowed_dirs],
+            "completion_observed": completion_observed,
+            "timed_out": timed_out,
+            "timeout_reason": timeout_reason,
+            "last_activity_at": last_activity_at,
             "duration_seconds": round(time.monotonic() - started_monotonic, 2),
             "telemetry": self._mission_telemetry(
-                executor="codex", provider=None, model=None, version=self._cached_command_version("codex", self.codex_path),
+                executor="codex", provider=native_provider, model=native_model, version=native_version,
                 duration_seconds=time.monotonic() - started_monotonic, events=event_payloads,
             ),
         }
+        persisted_status = status
+        if status == "CANCELLED" and self.show(mission_id).get("status") == "CANCEL_REQUESTED":
+            persisted_status = "CANCEL_REQUESTED"
         self._update(
             mission_id,
-            status=status,
+            status=persisted_status,
             ended_at=self._now(),
             return_code=return_code,
             final_message=str(final_path) if final_message.strip() else None,
             result_json=json.dumps(result, ensure_ascii=False),
             error=error,
+            activity_state=final_activity_state,
+            activity_reason=final_activity_reason,
+            native_provider=native_provider,
+            native_model=native_model,
+            native_version=native_version,
         )
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         return self.show(mission_id)
 
     def _run_opencode(self, mission_id: str, additional_dirs: list[Path] | None = None) -> dict[str, Any]:
@@ -2795,15 +3718,22 @@ class MissionBroker:
             for path in sorted(attachment_dir.rglob("*"))
             if path.is_file()
         ] if attachment_dir.exists() else []
-        prompt = self._prompt(mission["objective"], allowed_dirs, attachments, "opencode", mission.get("quality_feedback") or "", mission.get("preflight"))
+        prompt = self._prompt(
+            mission["objective"], allowed_dirs, attachments, "opencode", mission.get("quality_feedback") or "",
+            mission.get("preflight"), mission.get("original_request"),
+        )
         prompt_path.write_text(prompt, encoding="utf-8")
-        self._update(mission_id, status="RUNNING", started_at=self._now(), quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        started_at = self._now()
+        self._update(mission_id, status="RUNNING", started_at=started_at, last_activity_at=started_at, activity_state=ACTIVITY_ACTIVE, activity_reason="Executor OpenCode iniciado; aguardando eventos nativos.", quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
 
         executor = OpenCodeAcpExecutor(OpenCodeAcpConfig(
             command_prefix=(self.opencode_path,),
             workspace=workspace,
             additional_directories=tuple(allowed_dirs),
         ))
+        self._register_execution(mission_id, executor)
         event_path = Path(mission["event_log"])
         collected: list[dict[str, Any]] = []
         prompt_result: dict[str, Any] = {}
@@ -2811,10 +3741,8 @@ class MissionBroker:
         permission_decisions: list[dict[str, Any]] = []
 
         def write_event(payload: dict[str, Any]) -> None:
+            payload = self._persist_event(mission_id, event_path, payload)
             collected.append(payload)
-            with event_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._record_event(mission_id, json.dumps(payload, ensure_ascii=False))
 
         def collect_event(timeout: float | None = 0.0) -> bool:
             try:
@@ -2849,8 +3777,14 @@ class MissionBroker:
             event_path.write_text("", encoding="utf-8")
             initialized = executor.initialize()
             write_event({"type": "initialize", "result": initialized})
-            session = executor.new_session()
-            write_event({"type": "session/new", "result": session})
+            recovery_decision = mission.get("recovery", {}).get("decision", {}) if isinstance(mission.get("recovery"), dict) else {}
+            resume_requested = recovery_decision.get("strategy") != "retry"
+            if mission.get("native_session_id") and resume_requested:
+                session = executor.resume_session(str(mission["native_session_id"]))
+                write_event({"type": "session/resume", "result": session})
+            else:
+                session = executor.new_session()
+                write_event({"type": "session/new", "result": session})
             self._update(mission_id, native_session_id=executor.session_id)
             while collect_event():
                 pass
@@ -2881,11 +3815,7 @@ class MissionBroker:
             final_message = message_text(collected)
             if final_message:
                 final_path.write_text(final_message + "\n", encoding="utf-8")
-            artifacts = sorted(
-                str(path.relative_to(workspace))
-                for path in workspace.rglob("*")
-                if path.is_file() and ".git" not in path.parts
-            )
+            artifacts = sorted(str(path.relative_to(workspace)) for path in self._artifact_paths(workspace))
             stderr_lines = executor.transport.stderr_lines if executor.transport else []
             return_code = executor.close_transport()
             stderr_path.write_text("\n".join(stderr_lines) + "\n", encoding="utf-8")
@@ -2965,13 +3895,19 @@ class MissionBroker:
             for path in sorted(attachment_dir.rglob("*"))
             if path.is_file()
         ] if attachment_dir.exists() else []
-        prompt = self._prompt(mission["objective"], allowed_dirs, attachments, "claude_code", mission.get("quality_feedback") or "", mission.get("preflight"))
+        prompt = self._prompt(
+            mission["objective"], allowed_dirs, attachments, "claude_code", mission.get("quality_feedback") or "",
+            mission.get("preflight"), mission.get("original_request"),
+        )
         prompt += (
             "\nAntes de agir, consulte D:\\especialidades\\CATALOG.md, leia integralmente a Skill pertinente "
             "e utilize somente recursos profissionais adequados. Não modifique a biblioteca de especialidades."
         )
         prompt_path.write_text(prompt, encoding="utf-8")
-        self._update(mission_id, status="RUNNING", started_at=self._now(), quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        started_at = self._now()
+        self._update(mission_id, status="RUNNING", started_at=started_at, last_activity_at=started_at, activity_state=ACTIVITY_ACTIVE, activity_reason="Executor Claude Code iniciado; aguardando eventos nativos.", quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
 
         settings = self._claude_permission_settings()
         executor = ClaudeCodeExecutor(ClaudeCodeConfig(
@@ -2981,18 +3917,19 @@ class MissionBroker:
             additional_directories=tuple(allowed_dirs),
             settings=settings,
         ))
+        self._register_execution(mission_id, executor)
         collected: list[dict[str, Any]] = []
         event_path.parent.mkdir(parents=True, exist_ok=True)
         event_path.touch(exist_ok=True)
 
         def write_event(payload: dict[str, Any]) -> None:
+            payload = self._persist_event(mission_id, event_path, payload)
             collected.append(payload)
-            with event_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._record_event(mission_id, json.dumps(payload, ensure_ascii=False))
 
         try:
-            self._update(mission_id, process_pid=executor.start(prompt))
+            recovery_decision = mission.get("recovery", {}).get("decision", {}) if isinstance(mission.get("recovery"), dict) else {}
+            resume_id = mission.get("native_session_id") if recovery_decision.get("strategy") != "retry" else None
+            self._update(mission_id, process_pid=executor.start(prompt, resume_id))
             deadline = time.monotonic() + executor.config.request_timeout_seconds
             while True:
                 remaining = deadline - time.monotonic()
@@ -3020,11 +3957,7 @@ class MissionBroker:
                 final_message = self._claude_assistant_text(collected)
             if final_message:
                 final_path.write_text(executor.redact_text(final_message) + "\n", encoding="utf-8")
-            artifacts = sorted(
-                str(path.relative_to(workspace))
-                for path in workspace.rglob("*")
-                if path.is_file() and ".git" not in path.parts
-            )
+            artifacts = sorted(str(path.relative_to(workspace)) for path in self._artifact_paths(workspace))
             stderr_path.write_text(executor.redact_text("\n".join(executor.stderr_lines)) + "\n", encoding="utf-8")
             succeeded = result_event.get("subtype") in {"success", "completed"} and not result_event.get("is_error", False)
             status = "COMPLETED" if return_code == 0 and succeeded and artifacts and final_message else "FAILED"
@@ -3104,14 +4037,20 @@ class MissionBroker:
             for path in sorted(attachment_dir.rglob("*"))
             if path.is_file()
         ] if attachment_dir.exists() else []
-        prompt = self._prompt(mission["objective"], allowed_dirs, attachments, "cline", mission.get("quality_feedback") or "", mission.get("preflight"))
+        prompt = self._prompt(
+            mission["objective"], allowed_dirs, attachments, "cline", mission.get("quality_feedback") or "",
+            mission.get("preflight"), mission.get("original_request"),
+        )
         prompt += (
             "\nUse as ferramentas, plugins, Skills e MCP nativos do Cline. O modo headless está autorizado "
             "somente para operações rotineiras dentro do workspace atual. Não leia credenciais nem diretórios privados."
         )
         prompt_path.write_text(prompt, encoding="utf-8")
         before_snapshot = self._artifact_snapshot(workspace)
-        self._update(mission_id, status="RUNNING", started_at=self._now(), quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        started_at = self._now()
+        self._update(mission_id, status="RUNNING", started_at=started_at, last_activity_at=started_at, activity_state=ACTIVITY_ACTIVE, activity_reason="Executor Cline iniciado; aguardando eventos nativos.", quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
 
         executor = ClineExecutor(ClineConfig(
             command_prefix=(self.cline_path,),
@@ -3119,18 +4058,19 @@ class MissionBroker:
             provider=self.cline_provider or info.get("provider"),
             model=self.cline_model or info.get("model") or "agnes-3.0-flash",
         ))
+        self._register_execution(mission_id, executor)
         collected: list[dict[str, Any]] = []
         event_path.parent.mkdir(parents=True, exist_ok=True)
         event_path.write_text("", encoding="utf-8")
 
         def write_event(payload: dict[str, Any]) -> None:
+            payload = self._persist_event(mission_id, event_path, payload)
             collected.append(payload)
-            with event_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._record_event(mission_id, json.dumps(payload, ensure_ascii=False))
 
         try:
-            self._update(mission_id, process_pid=executor.start(prompt, mission.get("native_session_id")))
+            recovery_decision = mission.get("recovery", {}).get("decision", {}) if isinstance(mission.get("recovery"), dict) else {}
+            resume_id = mission.get("native_session_id") if recovery_decision.get("strategy") != "retry" else None
+            self._update(mission_id, process_pid=executor.start(prompt, resume_id))
             deadline = time.monotonic() + executor.config.request_timeout_seconds
             while True:
                 remaining = deadline - time.monotonic()
@@ -3260,14 +4200,20 @@ class MissionBroker:
             for path in sorted(attachment_dir.rglob("*"))
             if path.is_file()
         ] if attachment_dir.exists() else []
-        prompt = self._prompt(mission["objective"], allowed_dirs, attachments, "hermes", mission.get("quality_feedback") or "", mission.get("preflight"))
+        prompt = self._prompt(
+            mission["objective"], allowed_dirs, attachments, "hermes", mission.get("quality_feedback") or "",
+            mission.get("preflight"), mission.get("original_request"),
+        )
         prompt += (
             "\nUse as ferramentas nativas do Hermes. Leia as evidências antes de concluir e só declare entrega "
             "depois que os artefatos novos forem realmente escritos e verificados. Preserve os arquivos originais."
         )
         prompt_path.write_text(prompt, encoding="utf-8")
         before_snapshot = self._artifact_snapshot(workspace)
-        self._update(mission_id, status="RUNNING", started_at=self._now(), quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        started_at = self._now()
+        self._update(mission_id, status="RUNNING", started_at=started_at, last_activity_at=started_at, activity_state=ACTIVITY_ACTIVE, activity_reason="Executor Hermes iniciado; aguardando eventos nativos.", quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
 
         executor = HermesExecutor(HermesConfig(
             command_prefix=(python_path,),
@@ -3281,15 +4227,14 @@ class MissionBroker:
             enabled_toolsets=("file", "skills"),
             max_iterations=24,
         ))
+        self._register_execution(mission_id, executor)
         collected: list[dict[str, Any]] = []
         event_path.parent.mkdir(parents=True, exist_ok=True)
         event_path.write_text("", encoding="utf-8")
 
         def write_event(payload: dict[str, Any]) -> None:
+            payload = self._persist_event(mission_id, event_path, payload)
             collected.append(payload)
-            with event_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._record_event(mission_id, json.dumps(payload, ensure_ascii=False))
 
         try:
             self._update(mission_id, process_pid=executor.start(prompt))
@@ -3413,14 +4358,20 @@ class MissionBroker:
             for path in sorted(attachment_dir.rglob("*"))
             if path.is_file()
         ] if attachment_dir.exists() else []
-        prompt = self._prompt(mission["objective"], allowed_dirs, attachments, "goose", mission.get("quality_feedback") or "", mission.get("preflight"))
+        prompt = self._prompt(
+            mission["objective"], allowed_dirs, attachments, "goose", mission.get("quality_feedback") or "",
+            mission.get("preflight"), mission.get("original_request"),
+        )
         prompt += (
             "\nA biblioteca de especialidades e a Skill de Pesquisa já foram consultadas pelo Mission Broker antes desta chamada. "
             "Use as extensões e Skills nativas do Goose, especialmente web-search/web-research quando disponíveis. "
             "Não modifique D:\\especialidades, D:\\Romel ou D:\\Romel-Arquivo."
         )
         prompt_path.write_text(prompt, encoding="utf-8")
-        self._update(mission_id, status="RUNNING", started_at=self._now(), quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        started_at = self._now()
+        self._update(mission_id, status="RUNNING", started_at=started_at, last_activity_at=started_at, activity_state=ACTIVITY_ACTIVE, activity_reason="Executor Goose iniciado; aguardando eventos nativos.", quality_status="CORRECTING" if mission.get("quality_cycles") else None, error=None)
+        if self._cancellation_requested(mission_id):
+            return self._maybe_confirm_cancellation(mission_id)
 
         info = self._goose_info()
         executor = GooseExecutor(GooseConfig(
@@ -3432,18 +4383,18 @@ class MissionBroker:
             system_prompt=self._goose_system_prompt(),
             env_overrides={"GOOSE_MODE": "auto"},
         ))
+        self._register_execution(mission_id, executor)
         collected: list[dict[str, Any]] = []
         event_path.parent.mkdir(parents=True, exist_ok=True)
         event_path.touch(exist_ok=True)
 
         def write_event(payload: dict[str, Any]) -> None:
+            payload = self._persist_event(mission_id, event_path, payload)
             collected.append(payload)
-            with event_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._record_event(mission_id, json.dumps(payload, ensure_ascii=False))
 
         try:
-            resume_id = mission.get("native_session_id") or self._goose_session_id(workspace, mission_id)
+            recovery_decision = mission.get("recovery", {}).get("decision", {}) if isinstance(mission.get("recovery"), dict) else {}
+            resume_id = None if recovery_decision.get("strategy") == "retry" else mission.get("native_session_id") or self._goose_session_id(workspace, mission_id)
             if resume_id:
                 prompt += "\nEsta é uma retomada da sessão Goose existente. Não repita a coleta já feita; finalize os artefatos pedidos, valide as fontes e responda com o resultado final."
             self._update(mission_id, process_pid=executor.start(prompt, resume_id))
@@ -3474,11 +4425,7 @@ class MissionBroker:
             final_message = executor.assistant_text(collected)
             if final_message:
                 final_path.write_text(executor.redact_text(final_message) + "\n", encoding="utf-8")
-            artifacts = sorted(
-                str(path.relative_to(workspace))
-                for path in workspace.rglob("*")
-                if path.is_file() and ".git" not in path.parts
-            )
+            artifacts = sorted(str(path.relative_to(workspace)) for path in self._artifact_paths(workspace))
             stderr_path.write_text(executor.redact_text("\n".join(executor.stderr_lines)) + "\n", encoding="utf-8")
             completed = executor.completed_event(collected)
             completion_type = str(completed.get("type", "")).casefold()
@@ -3725,9 +4672,17 @@ Preserve arquivos originais, produza os artefatos solicitados e ao final informe
                     item[key] = update[key]
         return list(calls.values())
 
-    def _record_event(self, mission_id: str, line: str) -> None:
+    def _record_event(
+        self,
+        mission_id: str,
+        line: str,
+        *,
+        received_at: str | None = None,
+        activity: bool = True,
+    ) -> None:
         event_type = "raw"
         native_session_id = None
+        payload: Any = None
         try:
             payload = json.loads(line)
             event_type = str(payload.get("type", "json"))
@@ -3737,6 +4692,18 @@ Preserve arquivos originais, produza os artefatos solicitados e ao final informe
         except json.JSONDecodeError:
             pass
         fields: dict[str, Any] = {"last_event": event_type}
+        event_at = received_at
+        if not event_at and isinstance(payload, dict):
+            event_at = payload.get("melo_received_at") or payload.get("at")
+        if not event_at:
+            event_at = self._now()
+        if activity:
+            fields.update({
+                "last_activity_at": event_at,
+                "activity_state": ACTIVITY_ACTIVE,
+                "activity_reason": f"Evento nativo recebido: {event_type}.",
+            })
+        fields.update(self._native_identity(payload))
         if native_session_id:
             fields["native_session_id"] = native_session_id
         self._update(mission_id, **fields)
@@ -3747,15 +4714,36 @@ Preserve arquivos originais, produza os artefatos solicitados e ao final informe
             "return_code", "last_event", "final_message", "result_json", "error",
             "quality_status", "quality_reason", "quality_correction", "quality_feedback",
             "quality_cycles", "quality_json", "diagnosis_json", "recovery_json",
+            "cancellation_status", "cancel_requested_at", "cancel_confirmed_at", "last_proven_state",
+            "last_activity_at", "activity_state", "activity_reason", "native_provider", "native_model", "native_version",
         }
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unsupported mission fields: {', '.join(sorted(unknown))}")
         if not fields:
             return
-        assignments = ", ".join(f"{key}=?" for key in fields)
-        values = list(fields.values()) + [mission_id]
         with self._lock:
+            row = self.connection.execute(
+                "SELECT status, cancellation_status FROM missions WHERE mission_id=?", (mission_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"mission not found: {mission_id}")
+            current_status = str(row["status"])
+            incoming_status = fields.get("status")
+            if current_status in {"CANCEL_REQUESTED", "CANCELLED"} and incoming_status not in {"CANCEL_REQUESTED", "CANCELLED", RECOVERY_REQUIRED}:
+                fields.pop("status", None)
+                # A late native result must not approve, correct, dispatch or learn
+                # after the owner requested cancellation.
+                for key in ("quality_status", "quality_reason", "quality_correction", "quality_feedback", "quality_json"):
+                    fields.pop(key, None)
+            if current_status == "CANCELLED" and fields.get("cancellation_status") not in {None, CANCELLATION_CONFIRMED}:
+                fields.pop("cancellation_status", None)
+            if current_status == "CANCELLED":
+                fields.pop("error", None)
+            if not fields:
+                return
+            assignments = ", ".join(f"{key}=?" for key in fields)
+            values = list(fields.values()) + [mission_id]
             self.connection.execute(f"UPDATE missions SET {assignments} WHERE mission_id=?", values)
             self.connection.commit()
 
@@ -3773,10 +4761,12 @@ Preserve arquivos originais, produza os artefatos solicitados e ao final informe
         executor: str = "codex",
         feedback: str = "",
         preflight: dict[str, Any] | None = None,
+        original_request: str | None = None,
     ) -> str:
         resources = "\n".join(f"- {item}" for item in (additional_dirs or [])) or "- nenhum recurso adicional"
         files = "\n".join(f"- {item}" for item in (attachments or [])) or "- nenhum arquivo anexado"
         executor_name = {"opencode": "OpenCode", "claude_code": "Claude Code", "cline": "Cline", "goose": "Goose", "hermes": "Hermes"}.get(executor, "Codex")
+        original = str(original_request if original_request is not None else objective)
         correction = f"\nCorreção solicitada pela avaliação independente:\n{feedback}\nExecute a correção, preserve o trabalho aproveitável e verifique novamente os critérios.\n" if feedback.strip() else ""
         external_rule = (
             "- para a aquisição autorizada, use somente a origem e a operação descritas na autorização; não use serviços pagos, credenciais novas, diretórios protegidos ou efeitos externos além do escopo aprovado;\n"
@@ -3786,7 +4776,10 @@ Preserve arquivos originais, produza os artefatos solicitados e ao final informe
         preflight_text = json.dumps(preflight, ensure_ascii=False, indent=2) if isinstance(preflight, dict) else "nenhuma pré-análise adicional"
         return f"""Você é o executor {executor_name} desta missão Jarvis. Trabalhe autonomamente no workspace atual e entregue o resultado funcional, sem pedir aprovações durante etapas normais já autorizadas.
 
-Pedido original:
+Solicitação original integral do proprietário (não substitua por este plano):
+{original}
+
+Objetivo e plano complementar do despacho (não substitui a solicitação original):
 {objective}
 {correction}
 

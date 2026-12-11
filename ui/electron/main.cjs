@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Menu, dialog, session } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, session } = require("electron");
 const { spawn } = require("node:child_process");
+const fs = require("node:fs/promises");
 const path = require("node:path");
 const readline = require("node:readline");
 
@@ -8,6 +9,30 @@ app.setName("MELO ONE");
 app.setAppUserModelId("FerreiraTechnology.MeloOne");
 let backend = null;
 let quitting = false;
+
+function safeSuggestedName(value) {
+  const candidate = path.basename(String(value || "artefato"));
+  return candidate.replace(/[<>:"/\\|?*\x00-\x1F]/g, "_").trim() || "artefato";
+}
+
+ipcMain.handle("melo:save-file", async (event, request) => {
+  if (!request || typeof request !== "object") throw new Error("pedido de exportação inválido");
+  const bytes = request.bytes;
+  if (!(bytes instanceof Uint8Array) && !(bytes instanceof ArrayBuffer) && !Array.isArray(bytes)) {
+    throw new Error("conteúdo de exportação inválido");
+  }
+  const data = Buffer.from(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes);
+  if (data.byteLength > 256 * 1024 * 1024) throw new Error("artefato excede o limite de exportação");
+  const mime = typeof request.mime === "string" ? request.mime : "application/octet-stream";
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const result = await dialog.showSaveDialog(win, {
+    defaultPath: safeSuggestedName(request.suggestedName),
+    filters: [{ name: mime, extensions: [safeSuggestedName(request.suggestedName).split(".").pop() || "bin"] }],
+  });
+  if (result.canceled || !result.filePath) return { canceled: true };
+  await fs.writeFile(result.filePath, data);
+  return { canceled: false, filePath: result.filePath };
+});
 
 function isLocalAppOrigin(value) {
   try {
@@ -106,6 +131,7 @@ async function createWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      preload: path.join(__dirname, "preload.cjs"),
       sandbox: true,
     },
   });
