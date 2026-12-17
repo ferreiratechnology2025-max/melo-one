@@ -202,10 +202,19 @@ class OpenAIChatProvider(_HttpProvider):
     def _chat_messages(self, system: str, messages: list[dict[str, str]], json_mode: bool = True) -> str | dict[str, Any]:
         self._check_context(system, messages)
         payload = {"model": self.model_name, "temperature": self.temperature, "max_tokens": self.max_output_tokens, "messages": [{"role": "system", "content": system}, *messages]}
-        raw = self._request_json(f"{self.endpoint}/chat/completions", payload, self._headers())
-        choices = raw.get("choices") or []
-        content = choices[0].get("message", {}).get("content", "") if choices else ""
-        return _json_object(content) if json_mode else str(content)
+        for parse_attempt in range(2):
+            raw = self._request_json(f"{self.endpoint}/chat/completions", payload, self._headers())
+            choices = raw.get("choices") or []
+            content = choices[0].get("message", {}).get("content", "") if choices else ""
+            if not json_mode:
+                return str(content)
+            try:
+                return _json_object(content)
+            except ProviderError:
+                if parse_attempt == 0:
+                    continue
+                raise
+        raise ProviderError("invalid_json", "provider response was not a JSON object")
 
     def _chat(self, system: str, user: str) -> dict[str, Any]:
         return self._chat_messages(system, [{"role": "user", "content": user}])  # type: ignore[return-value]

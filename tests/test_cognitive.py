@@ -8,7 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from reportlab.pdfgen import canvas
+
 from control_os.cognitive import CognitiveAssistant
+from control_os.contracts import Evaluation
 from control_os.mission_broker import MissionBroker
 from control_os.provider import ProviderError
 from control_os.provider_manager import profile_template
@@ -146,6 +149,54 @@ class CognitiveTests(unittest.TestCase):
             finally:
                 restarted_broker.close()
 
+    def test_confirmed_memory_requires_user_evidence_but_inference_is_preserved(self):
+        class MemoryProvider:
+            def interpret(self, *_args, **_kwargs):
+                return {
+                    "action": "respond",
+                    "response": "Vou manter isso como hipótese até você confirmar.",
+                    "memory_updates": [
+                        {"category": "preference", "fact": "Prefere azul elétrico", "certainty": "confirmed"},
+                        {"category": "goal", "fact": "Pode avaliar uma oferta de divulgação simples", "certainty": "inference"},
+                    ],
+                }
+
+        with TemporaryDirectory() as directory:
+            assistant, broker = self.make_assistant(Path(directory))
+            assistant.providers.build_provider = lambda **_kwargs: MemoryProvider()
+            try:
+                assistant.handle("memory-integrity", "Quero entender opções de divulgação para meu negócio.")
+                memories = broker.cognitive_memories()
+                self.assertEqual(len(memories), 1)
+                self.assertEqual(memories[0]["certainty"], "inference")
+                self.assertEqual(memories[0]["source"], "assistant_inference")
+                self.assertEqual(memories[0]["fact"], "Pode avaliar uma oferta de divulgação simples")
+            finally:
+                broker.close()
+
+    def test_confirmed_memory_with_user_evidence_remains_confirmed(self):
+        class MemoryProvider:
+            def interpret(self, *_args, **_kwargs):
+                return {
+                    "action": "respond",
+                    "response": "Entendido.",
+                    "memory_updates": [
+                        {"category": "communication", "fact": "Prefere respostas diretas", "certainty": "confirmed"},
+                    ],
+                }
+
+        with TemporaryDirectory() as directory:
+            assistant, broker = self.make_assistant(Path(directory))
+            assistant.providers.build_provider = lambda **_kwargs: MemoryProvider()
+            try:
+                assistant.handle("memory-integrity", "Prefiro respostas diretas.")
+                memories = broker.cognitive_memories()
+                self.assertEqual(len(memories), 1)
+                self.assertEqual(memories[0]["certainty"], "confirmed")
+                self.assertEqual(memories[0]["source"], "owner")
+            finally:
+                broker.close()
+
     def test_initial_setup_persists_assistant_name_and_completion(self):
         with TemporaryDirectory() as directory:
             assistant, broker = self.make_assistant(Path(directory))
@@ -218,6 +269,58 @@ class CognitiveTests(unittest.TestCase):
                 self.assertEqual("quality", diagnosis["cause_category"])
                 self.assertEqual("correct", diagnosis["next_action"])
                 self.assertEqual(1, provider.calls)
+            finally:
+                broker.close()
+
+    def test_quality_evidence_extracts_pdf_and_preserves_source_without_binary_noise(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            assistant, broker = self.make_assistant(root)
+            try:
+                mission = broker.submit("avalie a apresentação preservada")
+                workspace = Path(mission["workspace"])
+                source = workspace / "src" / "gerar_apresentacao.py"
+                source.parent.mkdir(parents=True)
+                source_text = "# seção completa\n" + ("conteúdo-fonte\n" * 1_500)
+                source.write_text(source_text, encoding="utf-8")
+                pdf = workspace / "output" / "pdf" / "apresentacao.pdf"
+                pdf.parent.mkdir(parents=True)
+                document = canvas.Canvas(str(pdf), pagesize=(1280, 720))
+                document.drawString(80, 640, "Secao sete - proximos passos")
+                document.save()
+                image = workspace / "tmp" / "preview.png"
+                image.parent.mkdir(parents=True)
+                image.write_bytes(b"\x89PNG\r\n" + b"binary-payload" * 10_000)
+                svg = workspace / "tmp" / "preview.svg"
+                svg.write_text(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1080" viewBox="0 0 1080 1080">'
+                    '<rect width="1080" height="1080" fill="#0b1f3a"/><text fill="#b7c1cc">Tecnologia aplicada</text></svg>',
+                    encoding="utf-8",
+                )
+
+                captured: dict[str, object] = {}
+
+                class EvidenceProvider:
+                    def evaluate(self, _objective, _acceptance, evidence, _feedback=""):
+                        captured["evidence"] = evidence
+                        return Evaluation("approve", "evidências legíveis e preservadas")
+
+                assistant.providers.build_provider = lambda **_kwargs: EvidenceProvider()
+                result = assistant._evaluate_mission(broker.show(mission["mission_id"]), broker.artifacts(mission["mission_id"]))
+                evidence = {item["path"]: item for item in captured["evidence"] if isinstance(item, dict) and "path" in item}
+
+                self.assertEqual("approve", result["decision"])
+                self.assertIn("Secao sete", evidence["output/pdf/apresentacao.pdf"]["content"])
+                self.assertTrue(evidence["output/pdf/apresentacao.pdf"]["content_complete"])
+                self.assertIn("conteúdo-fonte", evidence["src/gerar_apresentacao.py"]["content"])
+                self.assertTrue(evidence["src/gerar_apresentacao.py"]["content_complete"])
+                self.assertIn("Evidência de imagem", evidence["tmp/preview.png"]["content"])
+                self.assertIn("dimensões=indisponíveis", evidence["tmp/preview.png"]["content"])
+                self.assertNotIn("binary-payload", evidence["tmp/preview.png"]["content"])
+                self.assertNotIn("PNG", evidence["tmp/preview.png"]["content"])
+                self.assertIn('width="1080"', evidence["tmp/preview.svg"]["content"])
+                self.assertIn("#0b1f3a", evidence["tmp/preview.svg"]["content"])
+                self.assertTrue(evidence["tmp/preview.svg"]["content_complete"])
             finally:
                 broker.close()
 

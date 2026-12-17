@@ -2831,6 +2831,59 @@ class MissionBroker:
     def _codex_completion_observed(events: list[dict[str, Any]]) -> bool:
         return any(str(event.get("type", "")).casefold() == "turn.completed" for event in events)
 
+    def _codex_reconciled_completion_fields(self, mission: dict[str, Any], artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Restore execution facts from a completed native run without dispatching it again."""
+        if str(mission.get("executor", "")).casefold() != "codex" or not artifacts:
+            return {}
+        event_path = Path(str(mission.get("event_log") or ""))
+        events = self._event_payloads(event_path)
+        if not self._codex_completion_observed(events):
+            return {}
+        command_completed = any(
+            str(event.get("type", "")).casefold() == "item.completed"
+            and isinstance(event.get("item"), dict)
+            and str(event["item"].get("type", "")).casefold() == "command_execution"
+            and event["item"].get("exit_code") == 0
+            for event in events
+        )
+        if not command_completed:
+            return {}
+        workspace = Path(str(mission.get("workspace") or ""))
+        final_path = Path(str(mission.get("final_message") or workspace.parent / "codex_final_message.md"))
+        try:
+            final_text = final_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            final_text = ""
+        if not final_text:
+            return {}
+        artifact_paths = [str(item.get("path")) for item in artifacts if isinstance(item, dict) and item.get("path")]
+        result = {
+            "status": "COMPLETED",
+            "executor": "codex",
+            "workspace": str(workspace),
+            "artifacts": artifact_paths,
+            "final_message": str(final_path),
+            "events": str(event_path),
+            "return_code": 0,
+            "completion_observed": True,
+            "reconciled_from_native_evidence": True,
+        }
+        return {
+            "return_code": 0,
+            "final_message": str(final_path),
+            "result_json": json.dumps(result, ensure_ascii=False),
+            "last_proven_state": "COMPLETED",
+            "activity_state": ACTIVITY_FINISHED,
+            "activity_reason": "Conclusão nativa confirmada por turn.completed, comando concluído e entrega preservada.",
+        }
+
+    @staticmethod
+    def _codex_process_exited(process: Any) -> bool:
+        try:
+            return process.poll() is not None
+        except (AttributeError, OSError):
+            return False
+
     @staticmethod
     def _codex_native_error(events: list[dict[str, Any]]) -> str | None:
         for event in reversed(events):
@@ -3347,6 +3400,7 @@ class MissionBroker:
             safe_review["learning"] = learning
         reason = str(review.get("reason") or "A entrega não atende a todos os critérios verificáveis.").strip()[:4_000]
         correction = str(review.get("correction") or "").strip()[:4_000] or None
+        reconciled_execution = self._codex_reconciled_completion_fields(mission, artifacts)
         self._append_operational_event(
             mission_id,
             "mission.quality_evaluation_finished",
@@ -3362,6 +3416,7 @@ class MissionBroker:
                 quality_json=json.dumps(safe_review, ensure_ascii=False),
                 error=None,
                 ended_at=self._now(),
+                **reconciled_execution,
             )
             if learning and learning.get("should_learn"):
                 try:
@@ -3395,6 +3450,7 @@ class MissionBroker:
                 quality_json=json.dumps(safe_review, ensure_ascii=False),
                 error=f"Entrega não aprovada: {reason}",
                 ended_at=self._now(),
+                **reconciled_execution,
             )
         else:
             self._update(
@@ -3574,9 +3630,11 @@ class MissionBroker:
                 try:
                     item = stdout_queue.get(timeout=min(1.0, max_deadline - now_monotonic, CODEX_IDLE_TIMEOUT_SECONDS - idle_elapsed))
                 except queue.Empty:
+                    if self._codex_process_exited(process):
+                        break
                     continue
                 if item is stdout_end:
-                    if process.poll() is not None:
+                    if self._codex_process_exited(process):
                         break
                     continue
                 line = str(item)

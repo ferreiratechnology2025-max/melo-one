@@ -523,7 +523,7 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                     self._sse("done", {"mission": mission, "artifacts": self.jarvis.broker.artifacts(mission_id)})
                     return
                 time.sleep(0.5)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
 
     def _sse(self, event: str, payload: object) -> None:

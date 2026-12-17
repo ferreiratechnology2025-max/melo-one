@@ -1,10 +1,24 @@
-# MELO ONE — núcleo cognitivo operacional
+# MELO ONE 0.1.3-alpha — Parceiro Inteligente de Produção
 
-MELO ONE é um assistente local que compreende a intenção do proprietário, conversa com Agnes, preserva memória e delega trabalho aos executores CLI que já existem no computador. O diferencial não é reimplementar esses agentes: é coordená-los, acompanhar evidências, avaliar a entrega e devolver somente um resultado verificável.
+MELO ONE é um parceiro inteligente de produção. Ele compreende a intenção do proprietário, conversa com Agnes, preserva memória e transforma necessidades em resultados concretos usando os executores que já existem no computador. Não é uma ferramenta de prompts, um chatbot convencional nem um monitor de processos: a conversa com Jarvis é o centro da experiência.
+
+Esta release consolida as melhorias validadas nas missões UI-002, UI-003, UI-004 e COGNICAO-001, sem substituir Agnes, duplicar memória, reconstruir o núcleo ou criar um novo orquestrador.
 
 O ciclo operacional é:
 
 `SOLICITAÇÃO → INTERPRETAÇÃO → CONVERSA OU DELEGAÇÃO → EXECUÇÃO NATIVA → AVALIAÇÃO → CORREÇÃO → ENTREGA`
+
+## Os cinco pilares
+
+| Pilar | Capacidade demonstrada nesta release | Limite ainda não plenamente homologado |
+|---|---|---|
+| **Inteligência** | Agnes distingue conversa, orientação e trabalho; fez descoberta de necessidades e evitou criar missão antes da autorização. | A compreensão geral ainda deve ser observada em uso operacional diversificado. |
+| **Interação** | Conversa natural, perguntas objetivas, correção de direção, anexos, acompanhamento e continuidade após uma entrega. | A experiência de voz e os diferentes formatos de interação dependem dos recursos instalados no ambiente. |
+| **Conhecimento** | Consulta aos catálogos existentes, seleção automática do executor e separação entre memória confirmada e inferência. | A cobertura de capacidades de todos os executores não é uniforme; Hermes permanece fora da homologação operacional. |
+| **Execução** | MissionBroker, Codex nativo, artefatos, avaliação original, reprodução, exportação e recuperação baseada em evidências. | A prova de aquisição de recurso ausente continua pendente; o fingerprint atual do Claude Code também requer validação específica. |
+| **Evolução** | Preferências corrigidas pelo usuário foram reutilizadas; somente conhecimento aprovado pode entrar no aprendizado permanente. | A evolução de longo prazo em múltiplos trabalhos reais ainda depende de uso assistido e validação progressiva. |
+
+**Demonstrado** não significa homologação irrestrita: as limitações acima permanecem visíveis para que o produto evolua a partir do uso real, sem prometer capacidades não comprovadas.
 
 ## Arquitetura atual
 
@@ -30,8 +44,8 @@ Para desenvolvimento a partir do código-fonte:
 - Os CLIs desejados devem estar instalados e autenticados por seus mecanismos oficiais.
 
 Para o instalador Windows x64, o usuário final não precisa instalar Python ou Node.js. O backend
-O backend Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.2.exe`; a inteligência,
-credenciais e executores continuam sendo configurados no primeiro uso.
+Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.3-alpha.exe`;
+a inteligência, credenciais e executores continuam sendo configurados no primeiro uso.
 
 - SQLite é usado para missões, memória conversacional, configurações e aprendizado aprovado.
 - Faster-Whisper usa a RTX/CUDA quando disponível e cai para CPU quando necessário; Edge TTS requer acesso à internet.
@@ -64,7 +78,7 @@ npm install
 npm run dist
 ```
 
-O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.2.exe`, com atalho no Menu
+O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.3-alpha.exe`, com atalho no Menu
 Iniciar e na área de trabalho, opção de diretório de instalação e desinstalador. O banco, as
 configurações, a memória, as missões e a chave protegida ficam no diretório de dados do usuário do
 Electron, fora da instalação; a desinstalação não apaga esses dados.
@@ -73,7 +87,7 @@ PRODUCT-004 e HOTFIX-001 foram validados em instalação limpa: inicialização,
 Agnes, health check, descoberta dos executores instalados, reinício com o banco preservado e
 desinstalação com dados do usuário preservados. A build validada foi x64, Electron 45.6.1,
 backend PyInstaller 6.20.0. Os instaladores 0.1.0 e 0.1.1 permanecem preservados; o hash do
-0.1.2 é informado junto do instalador gerado para esta release.
+0.1.2 permanece preservado como instalador e backup de rollback; o hash do 0.1.3-alpha é informado junto do instalador gerado para esta release.
 
 O instalador não copia credenciais, histórico, projetos, tokens ou `data` do ambiente de
 desenvolvimento. OpenCode não é copiado: se já estiver instalado, o MELO ONE o descobre pelo

@@ -64,9 +64,10 @@ function startBackend() {
   const backendExecutable = path.join(process.resourcesPath, "backend", "melo-one-backend.exe");
   const python = process.env.MELO_PYTHON || "py";
   const pythonArgs = process.env.MELO_PYTHON ? [] : ["-3.11"];
+  const developmentDataDir = process.env.MELO_USER_DATA_DIR ? path.resolve(process.env.MELO_USER_DATA_DIR) : null;
   const args = packaged
     ? ["--host", "127.0.0.1", "--port", "0", "--no-open", "--data-dir", dataRoot, "--static-root", path.join(process.resourcesPath, "ui-dist")]
-    : [...pythonArgs, "-m", "control_os.web_api", "--host", "127.0.0.1", "--port", "0", "--no-open"];
+    : [...pythonArgs, "-m", "control_os.web_api", "--host", "127.0.0.1", "--port", "0", "--no-open", "--static-root", path.join(projectRoot, "ui", "dist"), ...(developmentDataDir ? ["--data-dir", developmentDataDir] : [])];
   const environment = { ...process.env, PYTHONUNBUFFERED: "1" };
   if (packaged) {
     delete environment.MELO_AUTHORIZED_PROJECTS;

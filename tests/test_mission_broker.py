@@ -367,6 +367,57 @@ class MissionBrokerTests(unittest.TestCase):
         self.assertFalse(MissionBroker._codex_completion_observed(incomplete))
         self.assertIsNone(MissionBroker._codex_native_error(completed))
 
+    def test_codex_stream_reconciles_when_process_exits_before_stdout_eof(self):
+        class FinishedProcess:
+            def poll(self):
+                return 0
+
+        class RunningProcess:
+            def poll(self):
+                return None
+
+        self.assertTrue(MissionBroker._codex_process_exited(FinishedProcess()))
+        self.assertFalse(MissionBroker._codex_process_exited(RunningProcess()))
+
+    def test_quality_reconciles_completed_codex_evidence_without_reexecution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("avaliar entrega nativa preservada")
+                workspace = Path(mission["workspace"])
+                (workspace / "entrega.txt").write_text("entrega preservada", encoding="utf-8")
+                final_path = workspace.parent / "codex_final_message.md"
+                final_path.write_text("Entrega final preservada.", encoding="utf-8")
+                native_events = [
+                    {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0}},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "Entrega final preservada."}},
+                    {"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 2}},
+                ]
+                Path(mission["event_log"]).write_text(
+                    "\n".join(json.dumps(event, ensure_ascii=False) for event in native_events) + "\n",
+                    encoding="utf-8",
+                )
+                broker._update(
+                    mission["mission_id"],
+                    status="RECOVERY_REQUIRED",
+                    process_pid=987654,
+                    activity_state="STALLED",
+                )
+                broker.configure_quality_evaluator(lambda *_args: {"decision": "approve", "reason": "evidência suficiente"})
+
+                result = broker.evaluate_quality(mission["mission_id"])
+
+                self.assertEqual("COMPLETED", result["status"])
+                self.assertEqual("APPROVED", result["quality_status"])
+                self.assertEqual("FINISHED", result["activity_state"])
+                self.assertEqual(0, result["return_code"])
+                self.assertEqual(str(final_path), result["final_message"])
+                self.assertEqual("COMPLETED", result["last_proven_state"])
+                self.assertTrue(result["result"]["reconciled_from_native_evidence"])
+            finally:
+                broker.close()
+
     def test_codex_timeout_uses_activity_before_the_finite_maximum(self):
         self.assertGreater(CODEX_MAX_RUNTIME_SECONDS, 1_800.0)
         self.assertIsNone(MissionBroker._codex_timeout_reason(1_801.0, 1.0))

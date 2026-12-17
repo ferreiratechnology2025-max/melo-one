@@ -271,6 +271,7 @@ export const api = {
     body: JSON.stringify({ executor, confirm_cost: true }),
   }),
   getMission: (missionId: string) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}`),
+  evaluateQuality: (missionId: string) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/quality`, { method: "POST" }),
   cancelMission: (missionId: string) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/cancel`, { method: "POST" }),
   recoverMission: (missionId: string, strategy: "native_resume" | "retry", confirmUnknown = false) => request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/recover`, {
     method: "POST",

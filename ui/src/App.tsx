@@ -13,10 +13,9 @@ import {
   ThreadPrimitive,
   useAui,
   useAuiState,
-  useLocalRuntime,
+  useExternalStoreRuntime,
+  type AppendMessage,
   type AttachmentAdapter,
-  type ChatModelAdapter,
-  type ThreadMessage,
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 import {
@@ -48,7 +47,6 @@ import {
   Square,
   Sparkles,
   Sun,
-  TerminalSquare,
   Trash2,
   Volume2,
   VolumeX,
@@ -110,8 +108,26 @@ function executorLabel(executor: string | null | undefined): string {
 }
 
 function activityLabel(mission: Mission | null): string {
-  if (!mission?.activity_state) return "—";
+  if (!mission) return "—";
+  if (!mission.activity_state) return executionCompleted(mission) ? "Finalizada" : "—";
   return mission.activity_state === "ACTIVE" ? "Ativa" : mission.activity_state === "WAITING" ? "Aguardando evento" : mission.activity_state === "STALLED" ? "Impedida" : mission.activity_state === "FINISHED" ? "Finalizada" : mission.activity_state === "QUEUED" ? "Aguardando despacho" : mission.activity_state;
+}
+
+function executionCompleted(mission: Mission | null): boolean {
+  if (!mission) return false;
+  return mission.result?.status === "COMPLETED" || (
+    mission.activity_state === "FINISHED" &&
+    mission.return_code === 0 &&
+    Boolean(mission.final_message)
+  );
+}
+
+function rejectedAfterExecution(mission: Mission | null): boolean {
+  return Boolean(mission && mission.quality_status === "REJECTED" && executionCompleted(mission));
+}
+
+function producedDelivery(mission: Mission | null): boolean {
+  return Boolean(mission && (mission.status === "COMPLETED" || executionCompleted(mission)));
 }
 
 function nativeIdentity(mission: Mission | null): string {
@@ -188,7 +204,8 @@ async function exportArtifact(missionId: string, artifact: Artifact): Promise<vo
 }
 
 function missionSummary(mission: Mission): string {
-  if (mission.quality_status === "REJECTED") return `Entrega não aprovada${mission.quality_reason ? `: ${mission.quality_reason}` : ". Correção encaminhada ao executor."}`;
+  if (rejectedAfterExecution(mission)) return `O ${executorLabel(mission.executor)} concluiu a execução e os arquivos foram preservados. A avaliação de qualidade não aprovou a entrega${mission.quality_reason ? `: ${mission.quality_reason}` : ". Ela pode ser reavaliada sem repetir a produção."}`;
+  if (mission.quality_status === "REJECTED") return `Entrega não aprovada${mission.quality_reason ? `: ${mission.quality_reason}` : ". Correção necessária antes da entrega."}`;
   if (mission.status === "COMPLETED") return "Entrega concluída. Os artefatos produzidos estão disponíveis ao lado.";
   if (mission.status === "EVALUATING") return "A entrega está sendo avaliada com evidências reais.";
   if (mission.status === "CORRECTING") return "A entrega está sendo aperfeiçoada com base na avaliação.";
@@ -208,6 +225,7 @@ function missionSummary(mission: Mission): string {
 
 function missionTitle(mission: Mission | null): string {
   if (!mission) return "Como posso ajudar?";
+  if (rejectedAfterExecution(mission)) return "Entrega produzida · revisão necessária";
   if (mission.status === "COMPLETED") return "Entrega concluída";
   if (mission.quality_status === "REJECTED") return "Entrega em aperfeiçoamento";
   if (mission.status === "WAITING_AUTHORIZATION") return "Aguardando autorização";
@@ -220,6 +238,7 @@ function missionTitle(mission: Mission | null): string {
 
 function conversationLabel(mission: Mission | null): string {
   if (!mission) return "Conversa pronta";
+  if (rejectedAfterExecution(mission)) return "Revisão de qualidade necessária";
   if (mission.status === "COMPLETED") return "Entrega concluída";
   if (mission.quality_status === "REJECTED") return "Correção necessária";
   if (mission.status === "WAITING_AUTHORIZATION") return "Aguardando autorização";
@@ -236,6 +255,10 @@ function messagesForConversation(messages: CognitiveMessage[]): ThreadMessageLik
     content: message.content,
     createdAt: new Date(message.created_at),
   }));
+}
+
+function cognitiveMessageSignature(messages: CognitiveMessage[]): string {
+  return messages.map((message) => `${message.message_id}:${message.role}:${message.content}`).join("\u001f");
 }
 
 function makeId(prefix: string): string {
@@ -527,24 +550,15 @@ function useMissionAttachments(): AttachmentAdapter {
   }), []);
 }
 
-function createMissionAdapter(conversationId: string, onMissionCreated: (mission: Mission) => void, onCognitiveReply: (conversationId: string, response: string, provider?: CognitiveReply["provider"]) => void): ChatModelAdapter {
-  return {
-    async run({ messages }) {
-      const last = messages.at(-1);
-      if (!last || last.role !== "user") {
-        return { content: [{ type: "text", text: "Descreva uma missão para eu iniciar." }] };
-      }
-      const objective = last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Analise os arquivos anexados e entregue um resultado verificável.";
-      const attachments = last.attachments.map((attachment) => {
-        const part = attachment.content.find((item) => item.type === "file");
-        return part && part.type === "file" ? { name: attachment.name, data: part.data } : null;
-      }).filter((attachment): attachment is { name: string; data: string } => attachment !== null);
-      const reply = await api.sendCognitiveMessage(conversationId, objective, attachments);
-      if (reply.mission) onMissionCreated(reply.mission);
-      onCognitiveReply(conversationId, reply.response, reply.provider);
-      return { content: [{ type: "text", text: reply.response }] };
-    },
-  };
+function appendMessageText(message: AppendMessage): string {
+  return message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim();
+}
+
+function attachmentsFromMessage(message: AppendMessage): Array<{ name: string; data: string }> {
+  return (message.attachments ?? []).map((attachment) => {
+    const part = attachment.content.find((item) => item.type === "file");
+    return part && part.type === "file" ? { name: attachment.name, data: part.data } : null;
+  }).filter((attachment): attachment is { name: string; data: string } => attachment !== null);
 }
 
 function JarvisMessage({ assistantName, onSpeak }: { assistantName: string; onSpeak: (text: string) => void }) {
@@ -633,12 +647,26 @@ function Composer({ assistantName, voice }: { assistantName: string; voice: Voic
   );
 }
 
-function ThreadSurface({ assistantName, voice }: { assistantName: string; voice: VoiceController }) {
+function ConversationDelivery({ mission, artifacts }: { mission: Mission; artifacts: Artifact[] }) {
+  if (!artifacts.length) return null;
+  return (
+    <section className="conversation-delivery" aria-label="Entrega na conversa">
+      <div className="conversation-delivery-head">
+        <div><span className="section-kicker">Entrega na conversa</span><h2>Resultado disponível</h2></div>
+        <span className="delivery-count">{artifacts.length} arquivo{artifacts.length === 1 ? "" : "s"}</span>
+      </div>
+      <PrimaryArtifactDelivery mission={mission} artifacts={artifacts} />
+    </section>
+  );
+}
+
+function ThreadSurface({ assistantName, voice, mission, artifacts }: { assistantName: string; voice: VoiceController; mission: Mission | null; artifacts: Artifact[] }) {
   return (
     <ThreadPrimitive.Root className="thread-root">
       <ThreadPrimitive.Viewport className="thread-viewport" turnAnchor="bottom">
         <div className="thread-content">
           <ThreadPrimitive.Messages components={{ Message: () => <JarvisMessage assistantName={assistantName} onSpeak={voice.speak} /> }} />
+          {mission && <ConversationDelivery mission={mission} artifacts={artifacts} />}
         </div>
         <ThreadPrimitive.ViewportFooter className="thread-footer">
         <Composer assistantName={assistantName} voice={voice} />
@@ -648,26 +676,67 @@ function ThreadSurface({ assistantName, voice }: { assistantName: string; voice:
   );
 }
 
-function MissionRuntime({ conversationId, conversationMessages, hasSelectedMission, assistantName, voice, onMissionCreated, onCognitiveReply }: { conversationId: string; conversationMessages: CognitiveMessage[]; hasSelectedMission: boolean; assistantName: string; voice: VoiceController; onMissionCreated: (mission: Mission) => void; onCognitiveReply: (conversationId: string, response: string, provider?: CognitiveReply["provider"]) => void }) {
+function MissionRuntime({ conversationId, conversationMessages, hasSelectedMission, assistantName, voice, mission, artifacts, onMissionCreated, onCognitiveReply, onConversationUpdated }: { conversationId: string; conversationMessages: CognitiveMessage[]; hasSelectedMission: boolean; assistantName: string; voice: VoiceController; mission: Mission | null; artifacts: Artifact[]; onMissionCreated: (mission: Mission) => void; onCognitiveReply: (conversationId: string, response: string, provider?: CognitiveReply["provider"]) => void; onConversationUpdated: (conversationId: string, messages: CognitiveMessage[]) => void }) {
   const attachmentAdapter = useMissionAttachments();
-  const adapter = useMemo(() => createMissionAdapter(conversationId, onMissionCreated, onCognitiveReply), [conversationId, onMissionCreated, onCognitiveReply]);
   const initialMessages = useMemo(() => conversationMessages.length ? messagesForConversation(conversationMessages) : hasSelectedMission ? [] : INITIAL_GREETING, [conversationMessages, hasSelectedMission]);
-  const runtime = useLocalRuntime(adapter, { initialMessages, adapters: { attachments: attachmentAdapter } });
+  const conversationSignature = useMemo(() => cognitiveMessageSignature(conversationMessages), [conversationMessages]);
+  const [messages, setMessages] = useState<ThreadMessageLike[]>(initialMessages);
+  const [isSending, setIsSending] = useState(false);
+  const syncedSignature = useRef(conversationSignature);
+
+  useEffect(() => {
+    if (syncedSignature.current === conversationSignature) return;
+    syncedSignature.current = conversationSignature;
+    setMessages(initialMessages);
+  }, [conversationSignature, initialMessages]);
+
+  const onNew = useCallback(async (message: AppendMessage) => {
+    const objective = appendMessageText(message) || "Analise os arquivos anexados e entregue um resultado verificável.";
+    const attachments = attachmentsFromMessage(message);
+    setIsSending(true);
+    try {
+      const reply = await api.sendCognitiveMessage(conversationId, objective, attachments);
+      if (reply.mission) onMissionCreated(reply.mission);
+      onCognitiveReply(conversationId, reply.response, reply.provider);
+      try {
+        const history = await api.getConversation(conversationId);
+        const nextSignature = cognitiveMessageSignature(history.messages);
+        syncedSignature.current = nextSignature;
+        onConversationUpdated(conversationId, history.messages);
+        setMessages(messagesForConversation(history.messages));
+      } catch {
+        setMessages((current) => [...current, { id: makeId("user"), role: "user", content: objective, createdAt: new Date() }, { id: makeId("assistant"), role: "assistant", content: reply.response, createdAt: new Date() }]);
+      }
+    } finally {
+      setIsSending(false);
+    }
+  }, [conversationId, onConversationUpdated, onCognitiveReply, onMissionCreated]);
+
+  const runtime = useExternalStoreRuntime<ThreadMessageLike>({
+    messages,
+    convertMessage: (message) => message,
+    setMessages: (nextMessages) => setMessages([...nextMessages]),
+    onNew,
+    isRunning: isSending,
+    isSendDisabled: isSending,
+    adapters: { attachments: attachmentAdapter },
+  });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ThreadSurface assistantName={assistantName} voice={voice} />
+      <ThreadSurface assistantName={assistantName} voice={voice} mission={mission} artifacts={artifacts} />
     </AssistantRuntimeProvider>
   );
 }
 
 function StatusPill({ status, qualityStatus }: { status: string; qualityStatus?: string | null }) {
   const displayStatus = qualityStatus === "REJECTED" ? "NOT_APPROVED" : status;
-  return <span className={`status-pill status-${displayStatus.toLowerCase()}`}><span className="status-dot" />{statusLabel(displayStatus)}</span>;
+  const title = qualityStatus === "REJECTED" ? "A avaliação de qualidade não aprovou a entrega" : undefined;
+  return <span className={`status-pill status-${displayStatus.toLowerCase()}`} title={title}><span className="status-dot" />{statusLabel(displayStatus)}</span>;
 }
 
 function Sidebar({ missions, selectedId, view, onNew, onSelect, onView }: { missions: Mission[]; selectedId: string | null; view: View; onNew: () => void; onSelect: (id: string) => void; onView: (view: View) => void }) {
   const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING", "CANCEL_REQUESTED"].includes(mission.status));
-  const completed = missions.filter((mission) => mission.status === "COMPLETED");
+  const completed = missions.filter((mission) => producedDelivery(mission));
   return (
     <aside className="sidebar">
       <div className="brand-lockup"><div className="brand-mark">M</div><div><strong>MELO ONE</strong><span>inteligência operacional</span></div></div>
@@ -678,6 +747,15 @@ function Sidebar({ missions, selectedId, view, onNew, onSelect, onView }: { miss
         <button className="nav-item" onClick={() => onSelect(running[0]?.mission_id ?? "")}><Radio size={16} aria-hidden="true" />Em execução<span className="nav-count">{running.length || "—"}</span></button>
         <button className="nav-item" onClick={() => onSelect(completed[0]?.mission_id ?? "")}><Archive size={16} aria-hidden="true" />Entregas<span className="nav-count">{completed.length || "—"}</span></button>
       </nav>
+      <div className="history-list">
+        <div className="sidebar-section-label">Histórico de conversas</div>
+        {missions.length === 0 ? <p className="sidebar-empty">As conversas e entregas aparecerão aqui.</p> : missions.slice(0, 7).map((mission) => (
+          <button key={mission.mission_id} className={selectedId === mission.mission_id ? "history-row selected" : "history-row"} onClick={() => onSelect(mission.mission_id)}>
+            <span className={`history-status history-${mission.status.toLowerCase()}`} />
+            <span className="history-copy"><strong>{mission.objective}</strong><small>{formatTime(mission.started_at ?? mission.ended_at)}</small></span>
+          </button>
+        ))}
+      </div>
       <div className="sidebar-section-label">Sistema</div>
       <nav className="secondary-nav" aria-label="Configuração">
         <button className={view === "specialties" ? "nav-item active" : "nav-item"} onClick={() => onView("specialties")}><LayoutGrid size={16} aria-hidden="true" />Especialidades</button>
@@ -686,65 +764,53 @@ function Sidebar({ missions, selectedId, view, onNew, onSelect, onView }: { miss
         <button className={view === "settings" ? "nav-item active" : "nav-item"} onClick={() => onView("settings")}><Settings2 size={16} aria-hidden="true" />Configurações</button>
       </nav>
       <div className="sidebar-foot"><ShieldCheck size={15} aria-hidden="true" /><span>Local · workspace protegido</span></div>
-      <div className="history-list">
-        <div className="sidebar-section-label">Missões recentes</div>
-        {missions.length === 0 ? <p className="sidebar-empty">Nenhuma missão ainda.</p> : missions.slice(0, 7).map((mission) => (
-          <button key={mission.mission_id} className={selectedId === mission.mission_id ? "history-row selected" : "history-row"} onClick={() => onSelect(mission.mission_id)}>
-            <span className={`history-status history-${mission.status.toLowerCase()}`} />
-            <span className="history-copy"><strong>{mission.objective}</strong><small>{formatTime(mission.started_at ?? mission.ended_at)}</small></span>
-          </button>
-        ))}
-      </div>
     </aside>
   );
 }
 
-function MissionHeader({ mission, cognitive, executors, lastProvider, theme, missionRailOpen, onDetails, onMissionRailToggle, onThemeToggle }: { mission: Mission | null; cognitive: CognitiveConfig | null; executors: ExecutorConfig | null; lastProvider: CognitiveReply["provider"] | null; theme: Theme; missionRailOpen: boolean; onDetails: () => void; onMissionRailToggle: () => void; onThemeToggle: () => void }) {
-  const activeProfile = cognitive?.profiles.find((profile) => profile.id === cognitive.active_profile);
-  const usedProfile = lastProvider ? cognitive?.profiles.find((profile) => profile.id === lastProvider.id) : activeProfile;
-  const providerModel = lastProvider?.model ?? usedProfile?.model;
-  const providerName = usedProfile?.name ?? lastProvider?.id;
-  const activeExecutor = mission?.executor ?? executors?.default ?? "codex";
+function MissionHeader({ mission, cognitive, theme, missionRailOpen, onDetails, onMissionRailToggle, onThemeToggle }: { mission: Mission | null; cognitive: CognitiveConfig | null; theme: Theme; missionRailOpen: boolean; onDetails: () => void; onMissionRailToggle: () => void; onThemeToggle: () => void }) {
+  const assistantName = cognitive?.identity.assistant_name ?? "Jarvis";
   return (
     <header className="workspace-header">
       <div className="title-block"><span className="breadcrumb">MELO ONE <ChevronRight size={13} aria-hidden="true" /> Operação</span><h1>{missionTitle(mission)}</h1></div>
-      <div className="header-actions"><span className="cognitive-chip" title={providerModel ? `Modelo cognitivo utilizado: ${providerModel}` : "Nenhum modelo cognitivo configurado"}><Sparkles size={14} aria-hidden="true" />Cognitivo · {providerName ? `${providerName} · ` : ""}{providerModel ?? "não configurado"}</span><span className="executor-chip"><TerminalSquare size={15} aria-hidden="true" />Executor · {executorLabel(activeExecutor)}</span><button className="details-button rail-toggle" onClick={onMissionRailToggle} aria-expanded={missionRailOpen}><PanelRight size={15} aria-hidden="true" />{missionRailOpen ? "Ocultar painel" : "Mostrar painel"}</button><button className="details-button" onClick={onDetails}><PanelRight size={15} aria-hidden="true" />Detalhes técnicos</button><button className="theme-toggle" onClick={onThemeToggle} aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"} title={theme === "dark" ? "Tema claro" : "Tema escuro"}>{theme === "dark" ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}</button></div>
+      <div className="header-actions"><span className="assistant-chip"><Sparkles size={14} aria-hidden="true" />{assistantName}</span><button className="details-button rail-toggle" onClick={onMissionRailToggle} aria-expanded={missionRailOpen}><PanelRight size={15} aria-hidden="true" />{missionRailOpen ? "Ocultar painel" : "Mostrar painel"}</button><button className="details-button" onClick={onDetails}><Code2 size={15} aria-hidden="true" />Detalhes técnicos</button><button className="theme-toggle" onClick={onThemeToggle} aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"} title={theme === "dark" ? "Tema claro" : "Tema escuro"}>{theme === "dark" ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}</button></div>
     </header>
   );
 }
 
 function MissionTrack({ mission, artifacts, onOpenFolder, onCancel, onRecover }: { mission: Mission | null; artifacts: Artifact[]; onOpenFolder: () => void; onCancel: () => void; onRecover: () => void }) {
   const current = mission?.status;
+  const qualityRejectedAfterExecution = rejectedAfterExecution(mission);
   const steps = [
     { key: "request", label: "Pedido", meta: mission ? "recebido" : "aguardando" },
-    { key: "executor", label: executorLabel(mission?.executor) === "—" ? "Executor" : executorLabel(mission?.executor), meta: current === "RUNNING" ? "trabalhando" : current === "CORRECTING" ? "aperfeiçoando" : current === "WAITING_AUTHORIZATION" ? "aguardando autorização" : current === "CANCEL_REQUESTED" ? "confirmando cancelamento" : current === "CANCELLED" ? "cancelado" : current === "RECOVERY_REQUIRED" ? "interrompido" : current === "FAILED" ? "interrompido" : mission ? "acionado" : "aguardando" },
-    { key: "verify", label: "Verificação", meta: current === "EVALUATING" ? "avaliando" : current === "COMPLETED" ? "confirmada" : "aguardando resultado" },
+    { key: "executor", label: executorLabel(mission?.executor) === "—" ? "Executor" : executorLabel(mission?.executor), meta: qualityRejectedAfterExecution ? "concluído" : current === "RUNNING" ? "trabalhando" : current === "CORRECTING" ? "aperfeiçoando" : current === "WAITING_AUTHORIZATION" ? "aguardando autorização" : current === "CANCEL_REQUESTED" ? "confirmando cancelamento" : current === "CANCELLED" ? "cancelado" : current === "RECOVERY_REQUIRED" ? "interrompido" : current === "FAILED" ? "interrompido" : mission ? "acionado" : "aguardando" },
+    { key: "verify", label: "Verificação", meta: current === "EVALUATING" ? "avaliando" : qualityRejectedAfterExecution ? "não aprovada" : current === "COMPLETED" ? "confirmada" : "aguardando resultado" },
     { key: "delivery", label: "Entrega", meta: artifacts.length ? `${artifacts.length} arquivo${artifacts.length === 1 ? "" : "s"}` : "aguardando" },
   ];
-  const activeIndex = current === "RUNNING" || current === "CORRECTING" || current === "WAITING_AUTHORIZATION" || current === "CANCEL_REQUESTED" ? 1 : current === "EVALUATING" ? 2 : current === "COMPLETED" ? 3 : current === "FAILED" || current === "CANCELLED" || current === "RECOVERY_REQUIRED" ? 1 : mission ? 0 : -1;
+  const activeIndex = qualityRejectedAfterExecution ? 2 : current === "RUNNING" || current === "CORRECTING" || current === "WAITING_AUTHORIZATION" || current === "CANCEL_REQUESTED" ? 1 : current === "EVALUATING" ? 2 : current === "COMPLETED" ? 3 : current === "FAILED" || current === "CANCELLED" || current === "RECOVERY_REQUIRED" ? 1 : mission ? 0 : -1;
   return (
     <aside className="mission-rail">
       <div className="rail-heading"><div><span className="section-kicker">Rastro operacional</span><h2>Traçado da missão</h2></div><Zap size={16} aria-hidden="true" /></div>
       <div className="route" aria-label="Estado da missão">
         {steps.map((step, index) => {
-          const done = current === "COMPLETED" || (current !== "FAILED" && current !== "CANCELLED" && current !== "RECOVERY_REQUIRED" && index < activeIndex);
-          const failed = ["FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(current ?? "") && index === 1;
+          const done = current === "COMPLETED" || (qualityRejectedAfterExecution && (index < 2 || index === 3)) || (current !== "FAILED" && current !== "CANCELLED" && current !== "RECOVERY_REQUIRED" && index < activeIndex);
+          const failed = qualityRejectedAfterExecution ? index === 2 : ["FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(current ?? "") && index === 1;
           return <div className="route-step" key={step.key}><div className={`route-node ${done ? "done" : ""} ${index === activeIndex ? "active" : ""} ${failed ? "failed" : ""}`}>{done ? <Check size={13} aria-hidden="true" /> : <span>{index + 1}</span>}</div><div><strong>{step.label}</strong><small>{step.meta}</small></div></div>;
         })}
       </div>
       <div className="rail-divider" />
       <dl className="mission-facts">
-         <div><dt>Executor</dt><dd>{executorLabel(mission?.executor)}</dd></div>
+        <div><dt>Executor</dt><dd>{executorLabel(mission?.executor)}</dd></div>
         <div><dt>Estado</dt><dd>{mission ? <StatusPill status={mission.status} qualityStatus={mission.quality_status} /> : "—"}</dd></div>
-         <div><dt>Atividade</dt><dd>{activityLabel(mission)}</dd></div>
+        <div><dt>Atividade</dt><dd>{activityLabel(mission)}</dd></div>
         <div><dt>Tempo</dt><dd>{formatDuration(mission)}</dd></div>
-        <div><dt>PID</dt><dd className="mono">{mission?.process_pid ?? "—"}</dd></div>
-         <div><dt>Identidade nativa</dt><dd>{nativeIdentity(mission)}</dd></div>
       </dl>
+      {mission && <div className="rail-update"><span className="section-kicker">Acompanhamento</span><p>{missionSummary(mission)}</p></div>}
       {mission && ["QUEUED", "RUNNING", "EVALUATING", "CORRECTING", "WAITING_AUTHORIZATION", "CANCEL_REQUESTED"].includes(mission.status) && mission.status !== "CANCEL_REQUESTED" && <button className="details-button mission-action" onClick={onCancel}><Square size={14} aria-hidden="true" />Cancelar missão</button>}
       {mission?.status === "CANCEL_REQUESTED" && <p className="rail-note">Aguardando confirmação do executor nativo…</p>}
+      {qualityRejectedAfterExecution && <p className="rail-note">Execução concluída; os artefatos permanecem preservados para revisão.</p>}
       {mission?.status === "RECOVERY_REQUIRED" && <button className="details-button mission-action" onClick={onRecover}><RefreshCw size={14} aria-hidden="true" />Recuperar missão</button>}
-      {mission?.status === "COMPLETED" && <div className="delivery-card"><div className="delivery-card-head"><FileBox size={16} aria-hidden="true" /><strong>Entrega disponível</strong></div><p>{artifacts.length} artefato{artifacts.length === 1 ? "" : "s"} no workspace autorizado.</p><button onClick={onOpenFolder}><FolderOpen size={14} aria-hidden="true" />Abrir pasta</button></div>}
+      {producedDelivery(mission) && <div className="delivery-card"><div className="delivery-card-head"><FileBox size={16} aria-hidden="true" /><strong>{qualityRejectedAfterExecution ? "Arquivos preservados" : "Entrega disponível"}</strong></div><p>{artifacts.length} artefato{artifacts.length === 1 ? "" : "s"} no workspace autorizado.</p><button onClick={onOpenFolder}><FolderOpen size={14} aria-hidden="true" />Abrir pasta</button></div>}
       {!mission && <div className="rail-empty"><Clock3 size={17} aria-hidden="true" /><p>Envie um pedido para iniciar o primeiro traçado.</p></div>}
     </aside>
   );
@@ -801,7 +867,7 @@ function ArtifactPreview({ mission, artifact }: { mission: Mission; artifact: Ar
       setPreviewError(true);
     }
   };
-  if (!artifact.previewable) return null;
+  if (artifact.previewable === false) return null;
   if (previewError) return <p className="artifact-export-feedback">Não foi possível abrir a mídia.</p>;
   const mediaSource = fallbackSource ?? source;
   if (artifact.mime.startsWith("video/")) return <video className="artifact-preview-media" controls preload="metadata" src={mediaSource} onError={() => void recoverMedia()}>Seu navegador não consegue reproduzir este vídeo.</video>;
@@ -812,10 +878,23 @@ function ArtifactPreview({ mission, artifact }: { mission: Mission; artifact: Ar
 }
 
 function PrimaryArtifactDelivery({ mission, artifacts }: { mission: Mission; artifacts: Artifact[] }) {
-  const primary = artifacts.filter((artifact) => artifact.is_primary);
+  const declared = artifacts.filter((artifact) => artifact.is_primary);
+  const fallbackPdf = artifacts
+    .filter((artifact) => artifact.mime === "application/pdf")
+    .sort((left, right) => Number(right.path.toLowerCase().startsWith("output/pdf/")) - Number(left.path.toLowerCase().startsWith("output/pdf/")))[0];
+  const fallbackMedia = artifacts
+    .filter((artifact) => artifact.mime.startsWith("video/") || artifact.mime.startsWith("audio/") || artifact.mime.startsWith("image/"))
+    .sort((left, right) => {
+      const rank = (artifact: Artifact) => artifact.mime.startsWith("video/") ? 0 : artifact.mime.startsWith("audio/") ? 1 : 2;
+      return rank(left) - rank(right);
+    })[0];
+  const inferredArtifact = fallbackPdf ?? fallbackMedia;
+  const primary = declared.length ? declared : inferredArtifact ? [inferredArtifact] : [];
+  const inferred = declared.length === 0 && Boolean(inferredArtifact);
+  const inferredLabel = fallbackPdf ? "PDF final preservado" : fallbackMedia?.mime.startsWith("video/") ? "Vídeo preservado" : fallbackMedia?.mime.startsWith("audio/") ? "Áudio preservado" : "Imagem preservada";
   const supportingCount = artifacts.length - primary.length;
-  if (!primary.length) return <div className="empty-delivery primary-empty"><FileBox size={22} aria-hidden="true" /><p>O executor ainda não declarou um artefato final para apresentação direta. Os arquivos permanecem disponíveis nos detalhes técnicos.</p></div>;
-  return <div className="primary-artifacts">{primary.map((artifact) => <article className="primary-artifact" key={artifact.path}><div className="primary-artifact-head"><div className="primary-artifact-title"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><div><strong>{artifactName(artifact)}</strong><small>Entrega principal · {artifact.path}</small></div></div><ExportArtifactButton mission={mission} artifact={artifact} /></div><ArtifactPreview mission={mission} artifact={artifact} /><dl className="artifact-facts">{artifactFacts(artifact).map((fact) => <div key={fact}><dt>{fact}</dt></div>)}</dl>{artifact.delivery_evidence && artifact.delivery_evidence.length > 0 && <small className="artifact-evidence">Declarado por metadados de entrega existentes.</small>}</article>)}{supportingCount > 0 && <p className="delivery-support-note">{supportingCount} artefato{supportingCount === 1 ? " técnico permanece" : "s técnicos permanecem"} nos detalhes técnicos.</p>}</div>;
+  if (!primary.length) return <div className="empty-delivery primary-empty"><FileBox size={22} aria-hidden="true" /><p>Os arquivos permanecem disponíveis nos detalhes técnicos.</p></div>;
+  return <div className="primary-artifacts">{primary.map((artifact) => <article className="primary-artifact" key={artifact.path}><div className="primary-artifact-head"><div className="primary-artifact-title"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><div><strong>{artifactName(artifact)}</strong><small>{inferred ? `${inferredLabel} · ` : "Entrega principal · "}{artifact.path}</small></div></div><ExportArtifactButton mission={mission} artifact={artifact} /></div><ArtifactPreview mission={mission} artifact={artifact} /><dl className="artifact-facts">{artifactFacts(artifact).map((fact) => <div key={fact}><dt>{fact}</dt></div>)}</dl>{inferred ? <small className="artifact-evidence">Localizado no workspace autorizado; a declaração formal de entrega não foi registrada.</small> : artifact.delivery_evidence && artifact.delivery_evidence.length > 0 && <small className="artifact-evidence">Declarado por metadados de entrega existentes.</small>}</article>)}{supportingCount > 0 && <p className="delivery-support-note">{supportingCount} artefato{supportingCount === 1 ? " técnico permanece" : "s técnicos permanecem"} nos detalhes técnicos.</p>}</div>;
 }
 
 function ArtifactList({ mission, artifacts }: { mission: Mission; artifacts: Artifact[] }) {
@@ -828,7 +907,7 @@ function CapabilityRequestCard({ request, busy, onDecide }: { request: Capabilit
 }
 
 function TechnicalDetails({ events, mission, artifacts }: { events: EventRecord[]; mission: Mission | null; artifacts: Artifact[] }) {
-  return <section className="details-panel"><div className="details-head"><div><span className="section-kicker">Evidência opcional</span><h2>Eventos do executor</h2></div><span className="event-count">{events.length} eventos</span></div>{mission?.error && <div className="error-callout"><CircleHelp size={16} aria-hidden="true" /><span>{mission.error}</span></div>}<div className="event-list">{events.length === 0 ? <p className="empty-note">Os eventos aparecerão enquanto o executor trabalhar.</p> : events.slice(-16).map((event) => <div className="event-row" key={`${event.sequence}-${event.type}`}><span className="event-sequence">{String(event.sequence).padStart(3, "0")}</span><span className="event-type">{event.at ? `${formatEventTime(event.at)} · ` : ""}{event.type}</span><span className="event-payload">{typeof event.payload === "object" ? JSON.stringify(event.payload) : String(event.payload)}</span></div>)}</div>{mission && <div className="technical-artifacts"><div className="details-head"><div><span className="section-kicker">Workspace autorizado</span><h3>Artefatos e evidências</h3></div><span className="event-count">{artifacts.length} arquivos</span></div><ArtifactList mission={mission} artifacts={artifacts} /></div>}</section>;
+  return <section className="details-panel" aria-label="Detalhes técnicos"><div className="details-head"><div><span className="section-kicker">Evidência opcional</span><h2>Detalhes técnicos</h2></div><span className="event-count">{events.length} eventos</span></div>{mission && <dl className="technical-facts"><div><dt>Executor</dt><dd>{executorLabel(mission.executor)}</dd></div><div><dt>PID</dt><dd className="mono">{mission.process_pid ?? "—"}</dd></div><div><dt>Identidade nativa</dt><dd>{nativeIdentity(mission)}</dd></div><div><dt>Workspace</dt><dd className="mono">{mission.workspace}</dd></div></dl>}{mission?.error && <div className="error-callout"><CircleHelp size={16} aria-hidden="true" /><span>{mission.error}</span></div>}<div className="event-list">{events.length === 0 ? <p className="empty-note">Os eventos aparecerão enquanto o executor trabalhar.</p> : events.slice(-16).map((event) => <div className="event-row" key={`${event.sequence}-${event.type}`}><span className="event-sequence">{String(event.sequence).padStart(3, "0")}</span><span className="event-type">{event.at ? `${formatEventTime(event.at)} · ` : ""}{event.type}</span><span className="event-payload">{typeof event.payload === "object" ? JSON.stringify(event.payload) : String(event.payload)}</span></div>)}</div>{mission && <div className="technical-artifacts"><div className="details-head"><div><span className="section-kicker">Workspace autorizado</span><h3>Artefatos e evidências</h3></div><span className="event-count">{artifacts.length} arquivos</span></div><ArtifactList mission={mission} artifacts={artifacts} /></div>}</section>;
 }
 
 function MemoryEditor({ memory, onSaved }: { memory: CognitiveMemory; onSaved: (config: CognitiveConfig) => void }) {
@@ -887,8 +966,8 @@ function DecisionCenter({ missions, requests, authorizationBusy, onDecide, onSel
   const missionById = new Map(missions.map((mission) => [mission.mission_id, mission]));
   const pending = requests.filter((request) => request.status === "PENDING");
   const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING", "WAITING_AUTHORIZATION", "CANCEL_REQUESTED"].includes(mission.status));
-  const impediments = missions.filter((mission) => mission.status === "FAILED" || mission.status === "RECOVERY_REQUIRED" || mission.quality_status === "REJECTED");
-  const deliveries = missions.filter((mission) => mission.status === "COMPLETED" && mission.quality_status !== "REJECTED");
+  const impediments = missions.filter((mission) => !producedDelivery(mission) && (mission.status === "FAILED" || mission.status === "RECOVERY_REQUIRED" || mission.quality_status === "REJECTED"));
+  const deliveries = missions.filter((mission) => producedDelivery(mission));
   return <section className="support-panel decision-center"><div className="support-intro"><span className="section-kicker">Acompanhamento</span><h2>Central de decisões</h2><p>Autorizações, impedimentos, trabalhos em andamento e entregas são reunidos a partir dos estados reais do broker.</p></div><div className="decision-summary"><div><strong>{pending.length}</strong><span>autorizações pendentes</span></div><div><strong>{impediments.length}</strong><span>impedimentos</span></div><div><strong>{running.length}</strong><span>em execução</span></div><div><strong>{deliveries.length}</strong><span>entregas</span></div></div><section className="decision-section"><div className="settings-subhead"><div><span className="section-kicker">Aguardando decisão</span><h3>Autorizações do proprietário</h3></div><span className="event-count">{pending.length} pendentes</span></div>{pending.length === 0 ? <p className="empty-note">Nenhuma autorização pendente.</p> : <div className="decision-list">{pending.map((request) => { const mission = missionById.get(request.mission_id); return <article className="decision-row" key={request.request_id}><div><strong>{request.resource}</strong><p>{request.reason}</p><small>{mission?.objective ?? request.mission_id}</small><details><summary>Ver escopo</summary><span>Operação: {request.operation} · Origem: {request.source} · Custo: {request.cost}</span></details></div><div className="decision-actions"><button className="details-button" onClick={() => onSelectMission(request.mission_id)}>Abrir trabalho</button><button className="new-mission" disabled={authorizationBusy} onClick={() => onDecide(request, "approve")}>Aprovar</button><button className="details-button" disabled={authorizationBusy} onClick={() => onDecide(request, "reject")}>Recusar</button></div></article>; })}</div>}</section><section className="decision-section"><div className="settings-subhead"><div><span className="section-kicker">Estado operacional</span><h3>Trabalhos e impedimentos</h3></div></div><div className="decision-list">{[...running.slice(0, 5), ...impediments.slice(0, 5)].length === 0 ? <p className="empty-note">Nenhum trabalho em andamento ou impedimento registrado.</p> : [...running.slice(0, 5), ...impediments.slice(0, 5)].map((mission) => <article className="decision-row" key={`state-${mission.mission_id}`}><div><strong>{mission.objective}</strong><small>{mission.quality_status === "REJECTED" ? mission.quality_reason ?? "Entrega não aprovada" : mission.error ?? statusLabel(mission.status)}</small></div><div className="decision-actions"><StatusPill status={mission.status} qualityStatus={mission.quality_status} /><button className="details-button" onClick={() => onSelectMission(mission.mission_id)}>Abrir</button></div></article>)}</div></section><section className="decision-section"><div className="settings-subhead"><div><span className="section-kicker">Resultado</span><h3>Entregas disponíveis</h3></div></div><div className="decision-list">{deliveries.slice(0, 5).length === 0 ? <p className="empty-note">Nenhuma entrega concluída ainda.</p> : deliveries.slice(0, 5).map((mission) => <article className="decision-row" key={`delivery-${mission.mission_id}`}><div><strong>{mission.objective}</strong><small>{formatTime(mission.ended_at)} · {mission.executor}</small></div><div className="decision-actions"><StatusPill status={mission.status} qualityStatus={mission.quality_status} /><button className="details-button" onClick={() => onSelectMission(mission.mission_id)}>Abrir entrega</button></div></article>)}</div></section></section>;
 }
 
@@ -1160,6 +1239,7 @@ function App() {
   const [capabilityRequests, setCapabilityRequests] = useState<CapabilityRequest[]>([]);
   const [decisionRequests, setDecisionRequests] = useState<CapabilityRequest[]>([]);
   const [authorizationBusy, setAuthorizationBusy] = useState(false);
+  const [qualityBusy, setQualityBusy] = useState(false);
   const [cognitive, setCognitive] = useState<CognitiveConfig | null>(null);
   const [executors, setExecutors] = useState<ExecutorConfig | null>(null);
   const [lastProvider, setLastProvider] = useState<CognitiveReply["provider"] | null>(null);
@@ -1196,7 +1276,10 @@ function App() {
       setError(null);
       if (!initialSelection.current) {
         initialSelection.current = true;
-        if (response.missions[0]) setSelectedId(response.missions[0].mission_id);
+        if (response.missions[0]) {
+          setSelectedId(response.missions[0].mission_id);
+          setMissionRailOpen(true);
+        }
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Não foi possível conectar ao MELO ONE local.");
@@ -1317,7 +1400,7 @@ function App() {
       setError(cause instanceof Error ? cause.message : "Não foi possível excluir a conversa.");
     }
   }, [conversationId, startNewConversation, voice.reset]);
-  const onSelect = useCallback((id: string) => { if (id) { setSelectedId(id); setView("mission"); } }, []);
+  const onSelect = useCallback((id: string) => { if (id) { setSelectedId(id); setView("mission"); setMissionRailOpen(true); } }, []);
   const onMissionCreated = useCallback((mission: Mission) => {
     setMissions((current) => [mission, ...current.filter((item) => item.mission_id !== mission.mission_id)]);
     setSelectedId(mission.mission_id);
@@ -1334,6 +1417,9 @@ function App() {
     if (provider) setLastProvider(provider);
     if (replyConversationId === conversationId) voice.speakReply(response);
   }, [conversationId, voice.speakReply]);
+  const onConversationUpdated = useCallback((updatedConversationId: string, messages: CognitiveMessage[]) => {
+    if (updatedConversationId === conversationId) setConversationMessages(messages);
+  }, [conversationId]);
   const onCapabilityDecision = useCallback(async (request: CapabilityRequest, decision: "approve" | "reject") => {
     setAuthorizationBusy(true);
     try {
@@ -1348,6 +1434,22 @@ function App() {
       setAuthorizationBusy(false);
     }
   }, []);
+  const onReevaluateMission = useCallback(async () => {
+    if (!selectedMission || selectedMission.quality_status !== "REJECTED" || !window.confirm("Reavaliar os artefatos existentes com Agnes, sem repetir a produção?")) return;
+    setQualityBusy(true);
+    try {
+      const mission = await api.evaluateQuality(selectedMission.mission_id);
+      setMissions((current) => [mission, ...current.filter((item) => item.mission_id !== mission.mission_id)]);
+      const [artifactResponse, eventResponse] = await Promise.all([api.getArtifacts(mission.mission_id), api.getEvents(mission.mission_id)]);
+      setArtifacts(artifactResponse.artifacts);
+      setEvents(eventResponse.events);
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Não foi possível reavaliar a entrega preservada.");
+    } finally {
+      setQualityBusy(false);
+    }
+  }, [selectedMission]);
   const onOpenFolder = useCallback(() => { if (selectedMission) void api.openFolder(selectedMission.mission_id); }, [selectedMission]);
   const onCancelMission = useCallback(async () => {
     if (!selectedMission || !window.confirm("Solicitar o cancelamento desta missão? O broker preservará os eventos e artefatos já registrados.")) return;
@@ -1377,15 +1479,14 @@ function App() {
     <div className={missionRailOpen ? "app-shell" : "app-shell rail-collapsed"}>
       <Sidebar missions={missions} selectedId={selectedId} view={view} onNew={onNew} onSelect={onSelect} onView={setView} />
       <main className="workspace">
-        <MissionHeader mission={selectedMission} cognitive={cognitive} executors={executors} lastProvider={lastProvider} theme={theme} missionRailOpen={missionRailOpen} onDetails={() => setShowDetails((current) => !current)} onMissionRailToggle={() => setMissionRailOpen((current) => !current)} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} />
+        <MissionHeader mission={selectedMission} cognitive={cognitive} theme={theme} missionRailOpen={missionRailOpen} onDetails={() => setShowDetails((current) => !current)} onMissionRailToggle={() => setMissionRailOpen((current) => !current)} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} />
         {error && <div className="connection-banner"><CircleHelp size={16} aria-hidden="true" /><span>{error}</span><button onClick={() => void refreshMissions()}><Zap size={14} aria-hidden="true" />Tentar novamente</button></div>}
         {loading || !conversationReady ? <div className="loading-state"><div className="splash-mark">M</div><strong>MELO ONE</strong><span>Compreende. Aprende. Executa. Evolui.</span><small>Conectando ao workspace local…</small><div className="loading-orbit" /></div> : needsSetup ? <SetupPanel config={cognitive!} onSaved={onCognitiveSaved} /> : view !== "mission" ? <SupportPanel kind={view} cognitive={cognitive} voice={voiceConfig} executors={executors} voiceController={voice} missions={missions} requests={decisionRequests} authorizationBusy={authorizationBusy} onCognitiveSaved={onCognitiveSaved} onExecutorsSaved={setExecutors} onVoiceSaved={setVoiceConfig} onDecide={onCapabilityDecision} onSelectMission={onSelect} /> : <>
-          <section className="conversation-panel">
-            <div className="conversation-topline"><div><span className="live-indicator"><span />{conversationLabel(selectedMission)}</span><p>{selectedMission ? missionSummary(selectedMission) : "Converse naturalmente. O MELO ONE decide quando um pedido precisa de execução."}</p></div><div className="conversation-actions">{selectedMission && <StatusPill status={selectedMission.status} qualityStatus={selectedMission.quality_status} />}<button className="details-button conversation-delete" onClick={() => void onDeleteConversation()} title="Exclui somente as mensagens desta conversa"><Trash2 size={14} aria-hidden="true" />Excluir conversa</button></div></div>
+          <section className={`conversation-panel ${selectedMission && producedDelivery(selectedMission) ? "conversation-panel-completed" : ""}`}>
+            <div className="conversation-topline"><div><span className="live-indicator"><span />{conversationLabel(selectedMission)}</span><p>{selectedMission ? missionSummary(selectedMission) : "Converse naturalmente. O MELO ONE decide quando um pedido precisa de execução."}</p></div><div className="conversation-actions">{selectedMission && <StatusPill status={selectedMission.status} qualityStatus={selectedMission.quality_status} />}{selectedMission?.quality_status === "REJECTED" && <button className="details-button" onClick={() => void onReevaluateMission()} disabled={qualityBusy} title="Reavalia os arquivos já produzidos sem iniciar nova produção">{qualityBusy ? "Reavaliando…" : "Reavaliar entrega"}</button>}<button className="details-button conversation-delete" onClick={() => void onDeleteConversation()} title="Exclui somente as mensagens desta conversa"><Trash2 size={14} aria-hidden="true" />Excluir conversa</button></div></div>
             {pendingCapabilityRequest && <CapabilityRequestCard request={pendingCapabilityRequest} busy={authorizationBusy} onDecide={(decision) => void onCapabilityDecision(pendingCapabilityRequest, decision)} />}
-            <MissionRuntime key={`${conversationId}-${conversationReady ? "ready" : "loading"}`} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} />
+             <MissionRuntime key={`${conversationId}-${conversationReady ? "ready" : "loading"}`} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} mission={selectedMission} artifacts={artifacts} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} onConversationUpdated={onConversationUpdated} />
           </section>
-          {selectedMission && <section className="delivery-panel"><div className="details-head"><div><span className="section-kicker">Saída real</span><h2>Artefatos entregues</h2></div><span className="delivery-path mono">{selectedMission.workspace}</span></div><PrimaryArtifactDelivery mission={selectedMission} artifacts={artifacts} /></section>}
           {showDetails && <TechnicalDetails events={events} mission={selectedMission} artifacts={artifacts} />}
         </>}
       </main>

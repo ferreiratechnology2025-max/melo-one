@@ -17,6 +17,8 @@ class LocalOpenAIHandler(BaseHTTPRequestHandler):
     mode = "ok"
     expected_key = "test-secret"
     last_auth = None
+    calls = 0
+    last_payload = None
 
     def log_message(self, *_args):
         return
@@ -45,12 +47,17 @@ class LocalOpenAIHandler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             self._send(401, {"error": {"message": "unauthorized"}})
             return
+        LocalOpenAIHandler.calls += 1
+        length = int(self.headers.get("Content-Length", "0"))
+        LocalOpenAIHandler.last_payload = json.loads(self.rfile.read(length))
         if LocalOpenAIHandler.mode == "rate":
             self._send(429, {"error": {"message": "rate limited"}})
         elif LocalOpenAIHandler.mode == "invalid":
             self._send(200, b"not-json", "text/plain")
         else:
-            self._send(200, {"choices": [{"message": {"content": json.dumps({"capability_id": "artifact.create", "arguments": {}, "rationale": "local test"})}}], "usage": {"prompt_tokens": 12, "completion_tokens": 7, "cost": 0.12}})
+            invalid_content = LocalOpenAIHandler.mode == "invalid_content" or (LocalOpenAIHandler.mode == "invalid_content_once" and LocalOpenAIHandler.calls == 1)
+            content = "not a JSON object" if invalid_content else json.dumps({"capability_id": "artifact.create", "arguments": {}, "rationale": "local test"})
+            self._send(200, {"choices": [{"finish_reason": "stop", "message": {"content": content}}], "usage": {"prompt_tokens": 12, "completion_tokens": 7, "cost": 0.12}})
 
 
 class ProviderTests(unittest.TestCase):
@@ -60,6 +67,8 @@ class ProviderTests(unittest.TestCase):
         self.thread.start()
         LocalOpenAIHandler.mode = "ok"
         LocalOpenAIHandler.expected_key = "test-secret"
+        LocalOpenAIHandler.calls = 0
+        LocalOpenAIHandler.last_payload = None
         os.environ["NUCLEO_TEST_PROVIDER_KEY"] = "test-secret"
 
     def tearDown(self):
@@ -122,6 +131,33 @@ class ProviderTests(unittest.TestCase):
             provider.plan("x", [], [])
         self.assertEqual(rate_error.exception.code, "rate_limit")
         self.assertTrue(rate_error.exception.retryable)
+
+    def test_invalid_json_content_retries_once_without_changing_contract(self):
+        provider = OpenAIChatProvider("test-model", self.base_url, "NUCLEO_TEST_PROVIDER_KEY", timeout=2)
+        LocalOpenAIHandler.mode = "invalid_content_once"
+
+        result = provider.interpret("Return only JSON.", [{"role": "user", "content": "delegate this work"}])
+
+        self.assertEqual(result["capability_id"], "artifact.create")
+        self.assertEqual(LocalOpenAIHandler.calls, 2)
+        self.assertEqual(
+            set(LocalOpenAIHandler.last_payload),
+            {"model", "temperature", "max_tokens", "messages"},
+        )
+        self.assertNotIn("response_format", LocalOpenAIHandler.last_payload)
+        self.assertNotIn("tools", LocalOpenAIHandler.last_payload)
+        self.assertNotIn("tool_choice", LocalOpenAIHandler.last_payload)
+
+    def test_invalid_json_content_remains_rejected_after_bounded_retry(self):
+        provider = OpenAIChatProvider("test-model", self.base_url, "NUCLEO_TEST_PROVIDER_KEY", timeout=2)
+        LocalOpenAIHandler.mode = "invalid_content"
+        LocalOpenAIHandler.calls = 0
+
+        with self.assertRaises(ProviderError) as invalid_error:
+            provider.interpret("Return only JSON.", [{"role": "user", "content": "delegate this work"}])
+
+        self.assertEqual(invalid_error.exception.code, "invalid_json")
+        self.assertEqual(LocalOpenAIHandler.calls, 2)
 
     def test_profile_validation_rejects_remote_http_and_context_overflow(self):
         with TemporaryDirectory() as name:

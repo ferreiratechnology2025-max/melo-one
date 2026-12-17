@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import struct
 import unicodedata
 import uuid
 from pathlib import Path
@@ -17,6 +19,117 @@ DEFAULT_OWNER_NAME = "Romel"
 DEFAULT_ASSISTANT_NAME = "Jarvis"
 SPECIALTIES = "audiovisual, áudio e voz, desenvolvimento, design, pesquisa, literatura e comercial"
 MEMORY_CATEGORIES = frozenset({"profile", "communication", "preference", "goal", "project", "decision", "constraint", "other"})
+EVALUATION_TOTAL_TEXT_LIMIT = 120_000
+EVALUATION_FILE_TEXT_LIMIT = 40_000
+
+
+def _redact_evaluation_text(text: str) -> str:
+    text = re.sub(r"(?i)(authorization\s*:\s*bearer\s+|(?:api[_ -]?key|token|secret|password|senha)\s*[:=]\s*)\S+", r"\1[REDACTED]", text)
+    return re.sub(r"\b(?:sk|cpk)[-_][A-Za-z0-9_-]{8,}\b", "[REDACTED]", text, flags=re.IGNORECASE)
+
+
+def _evaluation_image_content(location: Path, mime: str) -> tuple[str, bool]:
+    """Expose safe, independently checkable media evidence to the evaluator."""
+    try:
+        file_size = location.stat().st_size
+    except OSError:
+        file_size = "unknown"
+
+    if mime == "image/svg+xml" or location.suffix.casefold() == ".svg":
+        try:
+            source = location.read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeError):
+            return f"[SVG preservado no workspace]\nmime={mime}\nbytes={file_size}\nconteúdo=indisponível", False
+        complete = len(source) <= EVALUATION_FILE_TEXT_LIMIT
+        if not complete:
+            source = source[:EVALUATION_FILE_TEXT_LIMIT] + "\n[conteúdo adicional omitido por limite por arquivo]"
+        return (
+            f"[Evidência SVG]\nmime={mime}\nbytes={file_size}\n"
+            "conteúdo textual do SVG (inclui dimensões, textos e atributos de cor):\n"
+            f"{source}",
+            complete,
+        )
+
+    width: int | None = None
+    height: int | None = None
+    mode = "unknown"
+    dominant_colors: list[str] = []
+    try:
+        from PIL import Image
+
+        with Image.open(location) as image:
+            width, height = image.size
+            mode = image.mode
+            sample = image.convert("RGB")
+            sample.thumbnail((128, 128))
+            colors = sample.getcolors(maxcolors=16_384)
+            if colors is None:
+                colors = sample.quantize(colors=16).convert("RGB").getcolors(maxcolors=16_384)
+            if colors:
+                dominant_colors = [
+                    f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x} ({count} amostras)"
+                    for count, rgb in sorted(colors, reverse=True)[:6]
+                ]
+    except (ImportError, OSError, ValueError, SyntaxError):
+        pass
+
+    if (width is None or height is None) and location.suffix.casefold() == ".png":
+        try:
+            header = location.read_bytes()[:24]
+            if header[:8] == b"\x89PNG\r\n\x1a\n" and len(header) >= 24:
+                width, height = struct.unpack(">II", header[16:24])
+        except (OSError, struct.error):
+            pass
+
+    lines = [f"[Evidência de imagem]", f"mime={mime}", f"bytes={file_size}"]
+    if width is not None and height is not None:
+        divisor = math.gcd(width, height)
+        lines.extend([
+            f"dimensões={width}x{height} px",
+            f"proporção={width // divisor}:{height // divisor}",
+            f"modo_de_cor={mode}",
+        ])
+    else:
+        lines.append("dimensões=indisponíveis")
+    lines.append(
+        "paleta_dominante=" + (", ".join(dominant_colors) if dominant_colors else "indisponível")
+    )
+    lines.append("A evidência foi extraída localmente do arquivo preservado; nenhum conteúdo binário foi convertido em texto bruto.")
+    return "\n".join(lines), width is not None and height is not None
+
+
+def _evaluation_content(location: Path, mime: str) -> tuple[str, bool]:
+    """Return evaluator-readable evidence without treating binary files as text."""
+    if mime == "application/pdf" or location.suffix.casefold() == ".pdf":
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(location))
+            pages = []
+            for index, page in enumerate(reader.pages, start=1):
+                page_text = (page.extract_text() or "").strip()
+                pages.append(f"[Página {index}]\n{page_text}")
+            text = "\n\n".join(pages).strip()
+            if text:
+                return text, len(text) <= EVALUATION_FILE_TEXT_LIMIT
+        except (OSError, ImportError, ValueError):
+            pass
+        return "[PDF preservado no workspace; a extração textual local não está disponível.]", False
+
+    if mime.startswith("image/") or location.suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}:
+        return _evaluation_image_content(location, mime)
+
+    if mime.startswith(("audio/", "video/")):
+        return "[Arquivo binário preservado no workspace; metadados e evidências textuais relacionadas permanecem disponíveis.]", False
+
+    try:
+        text = location.read_text(encoding="utf-8", errors="replace")
+    except (OSError, UnicodeError):
+        return "[Conteúdo não textual ou indisponível.]", False
+    complete = len(text) <= EVALUATION_FILE_TEXT_LIMIT
+    if not complete:
+        text = text[:EVALUATION_FILE_TEXT_LIMIT] + "\n[conteúdo adicional omitido por limite por arquivo]"
+    return text, complete
 
 DEFAULT_IDENTITY_PROMPT = """Você é Jarvis, assistente pessoal inteligente de Romel.
 
@@ -226,17 +339,19 @@ class CognitiveAssistant:
             sensitive = location.name.casefold() in {".env", ".env.local", "provider_secrets.json"} or location.suffix.casefold() in {".key", ".pem", ".p12", ".pfx"}
             if sensitive:
                 item["content"] = "[conteúdo omitido: arquivo sensível]"
-            elif total < 45_000:
-                try:
-                    text = location.read_text(encoding="utf-8", errors="replace")[:12_000]
-                    text = re.sub(r"(?i)(authorization\s*:\s*bearer\s+|(?:api[_ -]?key|token|secret|password|senha)\s*[:=]\s*)\S+", r"\1[REDACTED]", text)
-                    text = re.sub(r"\b(?:sk|cpk)[-_][A-Za-z0-9_-]{8,}\b", "[REDACTED]", text, flags=re.IGNORECASE)
-                    item["content"] = text
-                    total += len(text)
-                except (OSError, UnicodeError):
-                    item["content"] = "[conteúdo não textual ou indisponível]"
+            elif total < EVALUATION_TOTAL_TEXT_LIMIT:
+                text, complete = _evaluation_content(location, str(item.get("mime") or ""))
+                text = _redact_evaluation_text(text)
+                remaining = EVALUATION_TOTAL_TEXT_LIMIT - total
+                if len(text) > remaining:
+                    text = text[:remaining] + "\n[conteúdo adicional omitido pelo limite global da avaliação]"
+                    complete = False
+                item["content"] = text
+                item["content_complete"] = complete
+                total += len(text)
             else:
-                item["content"] = "[conteúdo omitido: limite de contexto da avaliação]"
+                item["content"] = "[conteúdo omitido: limite global da avaliação]"
+                item["content_complete"] = False
             evidence.append(item)
         evidence.append({
             "permanent_knowledge_available": [
@@ -497,7 +612,12 @@ class CognitiveAssistant:
             self.broker.append_conversation_message(conversation_id, "assistant", response)
             return {"response": response, "mode": "error", "error": getattr(exc, "code", "configuration")}
 
-        self._apply_memory_updates(decision)
+        user_evidence = "\n".join(
+            item["content"]
+            for item in [*history, {"role": "user", "content": content}]
+            if item.get("role") == "user"
+        )
+        self._apply_memory_updates(decision, user_evidence)
         action = str(decision.get("action", "respond")).lower()
         response = str(decision.get("response", "")).strip()
         source_mission_id = str(decision.get("mission_id", "")).strip()
@@ -628,7 +748,7 @@ class CognitiveAssistant:
         suffix = f" Recursos locais observados no catálogo: {observed_text}" if observed_text else ""
         return f"O catálogo de capacidades real está em {self.catalog_path}; especialidades disponíveis: {available}.{suffix}"
 
-    def _apply_memory_updates(self, decision: dict[str, Any]) -> None:
+    def _apply_memory_updates(self, decision: dict[str, Any], user_evidence: str = "") -> None:
         if not self._memory_enabled() or not isinstance(decision.get("memory_updates"), list):
             return
         for item in decision["memory_updates"][:5]:
@@ -641,7 +761,24 @@ class CognitiveAssistant:
             if certainty not in {"confirmed", "inference"}:
                 certainty = "inference"
             category = self._memory_category(item.get("category"))
+            if certainty == "confirmed" and not self._confirmed_memory_is_supported(fact, user_evidence):
+                continue
             self.broker.upsert_cognitive_memory(category, fact, certainty, "owner" if certainty == "confirmed" else "assistant_inference")
+
+    @staticmethod
+    def _memory_terms(value: str) -> set[str]:
+        normalized = unicodedata.normalize("NFKD", value.casefold())
+        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+        return set(re.findall(r"[a-z0-9]{3,}", normalized))
+
+    @classmethod
+    def _confirmed_memory_is_supported(cls, fact: str, user_evidence: str) -> bool:
+        fact_terms = cls._memory_terms(fact)
+        evidence_terms = cls._memory_terms(user_evidence)
+        if not fact_terms or not evidence_terms:
+            return False
+        overlap = len(fact_terms & evidence_terms)
+        return overlap >= 2 and overlap / len(fact_terms) >= 0.5
 
     @staticmethod
     def _memory_category(value: Any) -> str:
