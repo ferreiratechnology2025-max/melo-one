@@ -4,6 +4,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import {
@@ -38,6 +41,8 @@ import {
   Moon,
   Paperclip,
   PanelRight,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Radio,
   RefreshCw,
@@ -47,15 +52,17 @@ import {
   Square,
   Sparkles,
   Sun,
+  Type,
   Trash2,
   Volume2,
   VolumeX,
   Zap,
+  MoreHorizontal,
 } from "lucide-react";
 import { api, artifactUrl, type Artifact, type CapabilityRequest, type CognitiveConfig, type CognitiveMemory, type CognitiveMessage, type CognitiveReply, type EventRecord, type ExecutorConfig, type ExecutorInfo, type ExecutorValidation, type LearnedKnowledge, type Mission, type VoiceConfig } from "./api";
 
 type View = "mission" | "specialties" | "decisions" | "knowledge" | "settings";
-type SettingsArea = "intelligence" | "personality" | "memory" | "voice" | "executors";
+type SettingsArea = "appearance" | "intelligence" | "personality" | "memory" | "voice" | "executors";
 type Theme = "dark" | "light";
 
 const INITIAL_GREETING: ThreadMessageLike[] = [
@@ -83,6 +90,26 @@ const statusLabels: Record<string, string> = {
 
 function statusLabel(status: string): string {
   return statusLabels[status] ?? status;
+}
+
+type JarvisTone = "idle" | "active" | "waiting" | "complete" | "blocked";
+
+function jarvisTone(mission: Mission | null): JarvisTone {
+  if (!mission) return "idle";
+  if (producedDelivery(mission)) return "complete";
+  if (["FAILED", "RECOVERY_REQUIRED", "CANCELLED"].includes(mission.status)) return "blocked";
+  if (mission.status === "WAITING_AUTHORIZATION") return "waiting";
+  if (["QUEUED", "RUNNING", "EVALUATING", "CORRECTING", "CANCEL_REQUESTED"].includes(mission.status)) return "active";
+  return "idle";
+}
+
+function jarvisToneLabel(tone: JarvisTone): string {
+  return tone === "active" ? "em execução" : tone === "waiting" ? "aguardando decisão" : tone === "complete" ? "entrega concluída" : tone === "blocked" ? "impedimento identificado" : "pronto";
+}
+
+function JarvisPresence({ mission, compact = false }: { mission: Mission | null; compact?: boolean }) {
+  const tone = jarvisTone(mission);
+  return <span className={`jarvis-presence jarvis-${tone} ${compact ? "jarvis-presence-compact" : ""}`} role="img" aria-label={`Jarvis: ${jarvisToneLabel(tone)}`}><span className="jarvis-core">J</span><span className="jarvis-aura" aria-hidden="true" /></span>;
 }
 
 function formatTime(value: string | null): string {
@@ -561,7 +588,7 @@ function attachmentsFromMessage(message: AppendMessage): Array<{ name: string; d
   }).filter((attachment): attachment is { name: string; data: string } => attachment !== null);
 }
 
-function JarvisMessage({ assistantName, onSpeak }: { assistantName: string; onSpeak: (text: string) => void }) {
+function JarvisMessage({ assistantName, mission, onSpeak }: { assistantName: string; mission: Mission | null; onSpeak: (text: string) => void }) {
   const aui = useAui();
   useAuiState((state) => state.message.id);
   const messageText = aui.message.getCopyText();
@@ -575,7 +602,7 @@ function JarvisMessage({ assistantName, onSpeak }: { assistantName: string; onSp
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
         <div className="message message-assistant">
-          <div className="assistant-mark" aria-hidden="true">J</div>
+          <div className="assistant-mark"><JarvisPresence mission={mission} compact /></div>
           <div className="message-body">
             <div className="message-meta"><span>{assistantName}</span><span className="message-role">assistente</span></div>
             <MessagePrimitive.Parts />
@@ -665,7 +692,7 @@ function ThreadSurface({ assistantName, voice, mission, artifacts }: { assistant
     <ThreadPrimitive.Root className="thread-root">
       <ThreadPrimitive.Viewport className="thread-viewport" turnAnchor="bottom">
         <div className="thread-content">
-          <ThreadPrimitive.Messages components={{ Message: () => <JarvisMessage assistantName={assistantName} onSpeak={voice.speak} /> }} />
+          <ThreadPrimitive.Messages components={{ Message: () => <JarvisMessage assistantName={assistantName} mission={mission} onSpeak={voice.speak} /> }} />
           {mission && <ConversationDelivery mission={mission} artifacts={artifacts} />}
         </div>
         <ThreadPrimitive.ViewportFooter className="thread-footer">
@@ -734,18 +761,21 @@ function StatusPill({ status, qualityStatus }: { status: string; qualityStatus?:
   return <span className={`status-pill status-${displayStatus.toLowerCase()}`} title={title}><span className="status-dot" />{statusLabel(displayStatus)}</span>;
 }
 
-function Sidebar({ missions, selectedId, view, onNew, onSelect, onView }: { missions: Mission[]; selectedId: string | null; view: View; onNew: () => void; onSelect: (id: string) => void; onView: (view: View) => void }) {
+function Sidebar({ missions, selectedId, view, collapsed, onNew, onSelect, onView, onToggle, onResizeStart, onResizeKeyDown }: { missions: Mission[]; selectedId: string | null; view: View; collapsed: boolean; onNew: () => void; onSelect: (id: string) => void; onView: (view: View) => void; onToggle: () => void; onResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void; onResizeKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void }) {
   const running = missions.filter((mission) => ["RUNNING", "QUEUED", "EVALUATING", "CORRECTING", "CANCEL_REQUESTED"].includes(mission.status));
   const completed = missions.filter((mission) => producedDelivery(mission));
   return (
-    <aside className="sidebar">
-      <div className="brand-lockup"><div className="brand-mark">M</div><div><strong>MELO ONE</strong><span>inteligência operacional</span></div></div>
-      <button className="new-mission" onClick={onNew}><Plus size={17} aria-hidden="true" />Nova conversa</button>
+    <aside className="sidebar" aria-label="Navegação principal">
+      <div className="sidebar-topbar">
+        <div className="brand-lockup"><div className="brand-mark">M</div><div><strong>MELO ONE</strong><span>inteligência operacional</span></div></div>
+        <button className="sidebar-icon-button" onClick={onToggle} aria-label={collapsed ? "Expandir navegação" : "Recolher navegação"} title={collapsed ? "Expandir navegação" : "Recolher navegação"}>{collapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}</button>
+      </div>
+      <button className="new-mission" onClick={onNew} aria-label="Nova conversa"><Plus size={17} aria-hidden="true" /><span>Nova conversa</span></button>
       <nav className="primary-nav" aria-label="Navegação principal">
-        <button className={view === "mission" && !selectedId ? "nav-item active" : "nav-item"} onClick={onNew}><Inbox size={16} aria-hidden="true" />Operação</button>
-        <button className="nav-item" onClick={() => onSelect(missions[0]?.mission_id ?? "")}><History size={16} aria-hidden="true" />Histórico<span className="nav-count">{missions.length || "—"}</span></button>
-        <button className="nav-item" onClick={() => onSelect(running[0]?.mission_id ?? "")}><Radio size={16} aria-hidden="true" />Em execução<span className="nav-count">{running.length || "—"}</span></button>
-        <button className="nav-item" onClick={() => onSelect(completed[0]?.mission_id ?? "")}><Archive size={16} aria-hidden="true" />Entregas<span className="nav-count">{completed.length || "—"}</span></button>
+        <button className={view === "mission" && !selectedId ? "nav-item active" : "nav-item"} onClick={onNew} aria-label="Operação"><Inbox size={16} aria-hidden="true" /><span className="nav-item-label">Operação</span></button>
+        <button className="nav-item" onClick={() => onSelect(missions[0]?.mission_id ?? "")} aria-label="Histórico"><History size={16} aria-hidden="true" /><span className="nav-item-label">Histórico</span><span className="nav-count">{missions.length || "—"}</span></button>
+        <button className="nav-item" onClick={() => onSelect(running[0]?.mission_id ?? "")} aria-label="Em execução"><Radio size={16} aria-hidden="true" /><span className="nav-item-label">Em execução</span><span className="nav-count">{running.length || "—"}</span></button>
+        <button className="nav-item" onClick={() => onSelect(completed[0]?.mission_id ?? "")} aria-label="Entregas"><Archive size={16} aria-hidden="true" /><span className="nav-item-label">Entregas</span><span className="nav-count">{completed.length || "—"}</span></button>
       </nav>
       <div className="history-list">
         <div className="sidebar-section-label">Histórico de conversas</div>
@@ -758,27 +788,29 @@ function Sidebar({ missions, selectedId, view, onNew, onSelect, onView }: { miss
       </div>
       <div className="sidebar-section-label">Sistema</div>
       <nav className="secondary-nav" aria-label="Configuração">
-        <button className={view === "specialties" ? "nav-item active" : "nav-item"} onClick={() => onView("specialties")}><LayoutGrid size={16} aria-hidden="true" />Especialidades</button>
-        <button className={view === "decisions" ? "nav-item active" : "nav-item"} onClick={() => onView("decisions")}><ListChecks size={16} aria-hidden="true" />Decisões</button>
-        <button className={view === "knowledge" ? "nav-item active" : "nav-item"} onClick={() => onView("knowledge")}><BookOpen size={16} aria-hidden="true" />Conhecimento</button>
-        <button className={view === "settings" ? "nav-item active" : "nav-item"} onClick={() => onView("settings")}><Settings2 size={16} aria-hidden="true" />Configurações</button>
+        <button className={view === "specialties" ? "nav-item active" : "nav-item"} onClick={() => onView("specialties")} aria-label="Especialidades"><LayoutGrid size={16} aria-hidden="true" /><span className="nav-item-label">Especialidades</span></button>
+        <button className={view === "decisions" ? "nav-item active" : "nav-item"} onClick={() => onView("decisions")} aria-label="Decisões"><ListChecks size={16} aria-hidden="true" /><span className="nav-item-label">Decisões</span></button>
+        <button className={view === "knowledge" ? "nav-item active" : "nav-item"} onClick={() => onView("knowledge")} aria-label="Conhecimento"><BookOpen size={16} aria-hidden="true" /><span className="nav-item-label">Conhecimento</span></button>
+        <button className={view === "settings" ? "nav-item active" : "nav-item"} onClick={() => onView("settings")} aria-label="Configurações"><Settings2 size={16} aria-hidden="true" /><span className="nav-item-label">Configurações</span></button>
       </nav>
       <div className="sidebar-foot"><ShieldCheck size={15} aria-hidden="true" /><span>Local · workspace protegido</span></div>
+      <div className="sidebar-resizer" role="separator" tabIndex={0} aria-orientation="vertical" aria-label="Redimensionar navegação" onPointerDown={onResizeStart} onKeyDown={onResizeKeyDown} />
     </aside>
   );
 }
 
-function MissionHeader({ mission, cognitive, theme, missionRailOpen, onDetails, onMissionRailToggle, onThemeToggle }: { mission: Mission | null; cognitive: CognitiveConfig | null; theme: Theme; missionRailOpen: boolean; onDetails: () => void; onMissionRailToggle: () => void; onThemeToggle: () => void }) {
+function MissionHeader({ mission, cognitive, theme, missionRailOpen, detailsOpen, onDetails, onMissionRailToggle, onThemeToggle }: { mission: Mission | null; cognitive: CognitiveConfig | null; theme: Theme; missionRailOpen: boolean; detailsOpen: boolean; onDetails: () => void; onMissionRailToggle: () => void; onThemeToggle: () => void }) {
   const assistantName = cognitive?.identity.assistant_name ?? "Jarvis";
+  const needsAttention = mission?.status === "WAITING_AUTHORIZATION" || mission?.status === "FAILED" || mission?.status === "RECOVERY_REQUIRED";
   return (
     <header className="workspace-header">
-      <div className="title-block"><span className="breadcrumb">MELO ONE <ChevronRight size={13} aria-hidden="true" /> Operação</span><h1>{missionTitle(mission)}</h1></div>
-      <div className="header-actions"><span className="assistant-chip"><Sparkles size={14} aria-hidden="true" />{assistantName}</span><button className="details-button rail-toggle" onClick={onMissionRailToggle} aria-expanded={missionRailOpen}><PanelRight size={15} aria-hidden="true" />{missionRailOpen ? "Ocultar painel" : "Mostrar painel"}</button><button className="details-button" onClick={onDetails}><Code2 size={15} aria-hidden="true" />Detalhes técnicos</button><button className="theme-toggle" onClick={onThemeToggle} aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"} title={theme === "dark" ? "Tema claro" : "Tema escuro"}>{theme === "dark" ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}</button></div>
+      <div className="title-block"><span className="breadcrumb">MELO ONE <ChevronRight size={13} aria-hidden="true" /> {mission ? "Operação" : "Conversa"}</span><h1>{mission ? missionTitle(mission) : "Conversa com Jarvis"}</h1></div>
+      <div className="header-actions"><span className="assistant-chip"><JarvisPresence mission={mission} compact />{assistantName}</span><button className={`details-button rail-toggle ${needsAttention ? "needs-attention" : ""}`} onClick={onMissionRailToggle} aria-expanded={missionRailOpen} aria-label={missionRailOpen ? "Fechar acompanhamento da missão" : needsAttention ? "Abrir acompanhamento: intervenção necessária" : "Abrir acompanhamento da missão"}><span className="rail-indicator" aria-hidden="true" />{missionRailOpen ? "Fechar acompanhamento" : needsAttention ? "Intervenção necessária" : "Acompanhar missão"}</button><button className="details-button technical-toggle" onClick={onDetails} aria-expanded={detailsOpen} aria-label={detailsOpen ? "Ocultar detalhes técnicos" : "Mostrar detalhes técnicos"}><Code2 size={15} aria-hidden="true" />Detalhes</button><button className="theme-toggle" onClick={onThemeToggle} aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"} title={theme === "dark" ? "Tema claro" : "Tema escuro"}>{theme === "dark" ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}</button></div>
     </header>
   );
 }
 
-function MissionTrack({ mission, artifacts, onOpenFolder, onCancel, onRecover }: { mission: Mission | null; artifacts: Artifact[]; onOpenFolder: () => void; onCancel: () => void; onRecover: () => void }) {
+function MissionTrack({ mission, artifacts, onOpenFolder, onCancel, onRecover, onResizeStart, onResizeKeyDown }: { mission: Mission | null; artifacts: Artifact[]; onOpenFolder: () => void; onCancel: () => void; onRecover: () => void; onResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void; onResizeKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void }) {
   const current = mission?.status;
   const qualityRejectedAfterExecution = rejectedAfterExecution(mission);
   const steps = [
@@ -789,7 +821,8 @@ function MissionTrack({ mission, artifacts, onOpenFolder, onCancel, onRecover }:
   ];
   const activeIndex = qualityRejectedAfterExecution ? 2 : current === "RUNNING" || current === "CORRECTING" || current === "WAITING_AUTHORIZATION" || current === "CANCEL_REQUESTED" ? 1 : current === "EVALUATING" ? 2 : current === "COMPLETED" ? 3 : current === "FAILED" || current === "CANCELLED" || current === "RECOVERY_REQUIRED" ? 1 : mission ? 0 : -1;
   return (
-    <aside className="mission-rail">
+    <aside className="mission-rail" aria-label="Acompanhamento da missão">
+      <div className="rail-resizer" role="separator" tabIndex={0} aria-orientation="vertical" aria-label="Redimensionar acompanhamento" onPointerDown={onResizeStart} onKeyDown={onResizeKeyDown} />
       <div className="rail-heading"><div><span className="section-kicker">Rastro operacional</span><h2>Traçado da missão</h2></div><Zap size={16} aria-hidden="true" /></div>
       <div className="route" aria-label="Estado da missão">
         {steps.map((step, index) => {
@@ -1090,7 +1123,7 @@ function ExecutorsSettings({ config, onSaved }: { config: ExecutorConfig | null;
   return <section className="settings-area-section"><div className="settings-subhead"><div><span className="section-kicker">Operação</span><h3>Executores disponíveis</h3></div><span className="settings-badge">{available.length} habilitados</span></div><p className="settings-feedback">Testar executa uma chamada real, curta e controlada; confirme no botão porque o provedor poderá consumir tokens.</p><div className="cognitive-form"><label>Executor padrão<select value={selected} onChange={(event) => setSelected(event.target.value)} disabled={!available.length}>{available.map((executor) => <option key={executor.id} value={executor.id}>{executor.name}</option>)}</select></label></div><div className="executor-list">{config.executors.map((executor) => { const validation = executor.last_validation; const validationStatus = validation?.status === "running" ? "running" : executor.validation_status ?? (executor.operational ? "legacy" : "not_tested"); const evidence = validation?.evidence; return <article className="executor-card" key={executor.id}><div><strong>{executor.name}</strong><small>{executor.description}</small><div className="executor-checks"><span>Detecção: {executor.detected ? "detectado" : "ausente"}</span><span>Configuração: {executor.configured ? "configurada" : "incompleta"}</span><span>Autenticação: {executorAuthLabel(executor.authenticated, executor.auth_method)}</span></div>{executor.provider && <small className="mono">Provedor: {executor.provider}</small>}{executor.model && <small className="mono">Modelo: {executor.model}</small>}{executor.version && <small className="mono">Versão detectada: {executor.version}</small>}<label className="executor-path">Caminho do executável/runtime<input value={paths[executor.id] ?? executor.command ?? ""} onChange={(event) => setPaths((current) => ({ ...current, [executor.id]: event.target.value }))} /></label>{(executor.id === "cline" || executor.id === "goose") && <div className="executor-provider-fields"><label>Provedor<input value={providerModels[executor.id]?.provider ?? ""} onChange={(event) => setProviderModels((current) => ({ ...current, [executor.id]: { ...(current[executor.id] ?? { provider: "", model: "" }), provider: event.target.value } }))} /></label><label>Modelo<input value={providerModels[executor.id]?.model ?? ""} onChange={(event) => setProviderModels((current) => ({ ...current, [executor.id]: { ...(current[executor.id] ?? { provider: "", model: "" }), model: event.target.value } }))} /></label></div>}<div className="executor-options"><label><input type="checkbox" checked={executor.enabled !== false} onChange={(event) => void updateSettings(executor, { enabled: event.target.checked })} /> Habilitado</label><label><input type="checkbox" checked={executor.automatic_allowed === true} onChange={(event) => void updateSettings(executor, { automatic_allowed: event.target.checked })} /> Seleção automática</label></div>{validation && <div className={`executor-validation ${validationStatus}`} role="status" aria-live="polite"><strong>{executorValidationLabel(validationStatus)}</strong>{validationStatus === "running" && <small>{executorValidationPhase(validation)}</small>}{validation.completed_at && <small>Última validação: {formatTime(validation.completed_at)}</small>}{validation.status === "passed" && evidence && <small>Execução verificada · arquivo e resposta confirmados{typeof evidence.duration_seconds === "number" ? ` · ${evidence.duration_seconds}s` : ""}</small>}{validation.error && <small className="executor-error">{validation.error}</small>}{validation.guidance && <small className="executor-guidance">Orientação: {validation.guidance}</small>}</div>}</div><div className="executor-card-actions"><span className={`settings-badge ${executorValidationClass(validationStatus)}`}>{executorValidationLabel(validationStatus)}</span><span className={`settings-badge ${executor.available ? "" : "settings-badge-error"}`}>{executor.configuration ?? (executor.available ? "disponível" : "indisponível")}</span><button className="details-button" onClick={() => void savePath(executor)}>Salvar caminho</button>{(executor.id === "cline" || executor.id === "goose") && <button className="details-button" onClick={() => void saveProviderModel(executor)}>Salvar provedor/modelo</button>}<button className="details-button" onClick={() => void test(executor)} disabled={testing !== null}><Check size={14} aria-hidden="true" />{testing === executor.id ? "Testando…" : "Testar"}</button></div></article>; })}</div><div className="settings-actions"><button className="new-mission" onClick={() => void save()} disabled={!available.length}><Check size={14} aria-hidden="true" />Salvar executor padrão</button></div>{feedback && <p className="settings-feedback">{feedback}</p>}<p className="settings-feedback">A execução continua separada do modelo cognitivo. Cada executor conserva seus próprios Skills, plugins, MCP e autenticação; provedor/modelo editáveis usam a configuração do adaptador sem copiar credenciais.</p></section>;
 }
 
-function CognitiveSettings({ config, voice, executors, voiceController, onSaved, onExecutorsSaved, onVoiceSaved }: { config: CognitiveConfig | null; voice: VoiceConfig | null; executors: ExecutorConfig | null; voiceController: VoiceController; onSaved: (config: CognitiveConfig) => void; onExecutorsSaved: (config: ExecutorConfig) => void; onVoiceSaved: (config: VoiceConfig) => void }) {
+function CognitiveSettings({ config, voice, executors, voiceController, theme, fontScale, onThemeToggle, onFontScaleToggle, onSaved, onExecutorsSaved, onVoiceSaved }: { config: CognitiveConfig | null; voice: VoiceConfig | null; executors: ExecutorConfig | null; voiceController: VoiceController; theme: Theme; fontScale: "normal" | "large"; onThemeToggle: () => void; onFontScaleToggle: () => void; onSaved: (config: CognitiveConfig) => void; onExecutorsSaved: (config: ExecutorConfig) => void; onVoiceSaved: (config: VoiceConfig) => void }) {
   const [area, setArea] = useState<SettingsArea>("intelligence");
   const [selectedId, setSelectedId] = useState(config?.active_profile ?? "");
   const [draft, setDraft] = useState({ id: "", name: "", adapter: "openai_chat", base_url: "", model: "", api_key: "", credential_env: "", temperature: 0.7, timeout: 180, max_output_tokens: 2048 });
@@ -1100,6 +1133,7 @@ function CognitiveSettings({ config, voice, executors, voiceController, onSaved,
   const selected = config?.profiles.find((profile) => profile.id === selectedId);
   const isNew = selectedId === "__new__";
   const areas: Array<{ id: SettingsArea; label: string }> = [
+    { id: "appearance", label: "Aparência" },
     { id: "intelligence", label: "Inteligência" },
     { id: "personality", label: "Personalidade" },
     { id: "memory", label: "Memória" },
@@ -1157,12 +1191,37 @@ function CognitiveSettings({ config, voice, executors, voiceController, onSaved,
       <nav className="settings-area-nav" aria-label="Áreas de configuração">
         {areas.map((item) => <button key={item.id} className={area === item.id ? "settings-area active" : "settings-area"} aria-current={area === item.id ? "page" : undefined} onClick={() => { setArea(item.id); setFeedback(""); }}>{item.label}</button>)}
       </nav>
-      {area === "intelligence" && <section className="settings-area-section provider-settings"><div className="settings-subhead"><div><span className="section-kicker">Modelo cognitivo</span><h3>Perfil selecionado</h3></div>{selected && <span className={`settings-badge ${config.active_profile === selected.id ? "" : "settings-badge-muted"}`}>{config.active_profile === selected.id ? "ativo" : "disponível"}</span>}</div><div className="settings-toolbar"><label>Perfil selecionado<select aria-label="Perfil cognitivo" value={selectedId} onChange={(event) => setSelectedId(event.target.value)}>{config.profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · {profile.model}</option>)}<option value="__new__">Novo perfil</option></select></label></div><div className="cognitive-form"><label>Provedor<input value={draft.name} onChange={(event) => update("name", event.target.value)} placeholder="Agnes" /></label><label>Modelo<input value={draft.model} onChange={(event) => update("model", event.target.value)} placeholder="agnes-3.0-flash" /></label><label className="field-wide">URL da API<input value={draft.base_url} onChange={(event) => update("base_url", event.target.value)} placeholder="https://endpoint-real/v1" /></label><label>Chave API<input type="password" autoComplete="new-password" value={draft.api_key} onChange={(event) => update("api_key", event.target.value)} placeholder={selected?.credential_configured ? "Chave protegida · deixe vazio para manter" : "cpk… ou outra chave do provedor"} /><small>A chave nunca é devolvida à interface.</small></label></div><details className="advanced-settings"><summary>Configurações avançadas</summary><div className="cognitive-form"><label>Adaptador<select value={draft.adapter} onChange={(event) => update("adapter", event.target.value)}><option value="openai_chat">OpenAI Compatible</option><option value="ollama">Ollama local</option></select></label><label>Variável de ambiente<input value={draft.credential_env} onChange={(event) => update("credential_env", event.target.value)} placeholder="opcional" /></label><label>Temperatura<input type="number" min="0" max="2" step="0.1" value={draft.temperature} onChange={(event) => update("temperature", event.target.value)} /></label><label>Limite de saída<input type="number" min="256" step="256" value={draft.max_output_tokens} onChange={(event) => update("max_output_tokens", event.target.value)} /></label><label>Timeout (s)<input type="number" min="1" step="1" value={draft.timeout} onChange={(event) => update("timeout", event.target.value)} /></label></div></details><div className="settings-actions"><button className="new-mission" onClick={() => void saveTestActivate()} disabled={saving}><Check size={15} aria-hidden="true" />{saving ? "Verificando…" : "Salvar, testar e ativar"}</button></div>{feedback && <p className="settings-feedback">{feedback}</p>}</section>}
+       {area === "appearance" && <section className="settings-area-section appearance-settings"><div className="settings-subhead"><div><span className="section-kicker">Preferências visuais</span><h3>Uma superfície confortável para acompanhar o trabalho</h3></div><span className="settings-badge">persistente</span></div><div className="cognitive-form"><label>Tema<select value={theme} onChange={(event) => { if (event.target.value !== theme) onThemeToggle(); }}><option value="dark">Escuro</option><option value="light">Claro</option></select></label><label>Tamanho do texto<select value={fontScale} onChange={(event) => { if (event.target.value !== fontScale) onFontScaleToggle(); }}><option value="normal">Padrão</option><option value="large">Maior</option></select></label></div><p className="settings-feedback">Tema e tamanho do texto ficam salvos neste computador. As cores dos estados continuam acompanhadas por texto para não depender apenas de contraste ou movimento.</p></section>}
+       {area === "intelligence" && <section className="settings-area-section provider-settings"><div className="settings-subhead"><div><span className="section-kicker">Modelo cognitivo</span><h3>Perfil selecionado</h3></div>{selected && <span className={`settings-badge ${config.active_profile === selected.id ? "" : "settings-badge-muted"}`}>{config.active_profile === selected.id ? "ativo" : "disponível"}</span>}</div><div className="settings-toolbar"><label>Perfil selecionado<select aria-label="Perfil cognitivo" value={selectedId} onChange={(event) => setSelectedId(event.target.value)}>{config.profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · {profile.model}</option>)}<option value="__new__">Novo perfil</option></select></label></div><div className="cognitive-form"><label>Provedor<input value={draft.name} onChange={(event) => update("name", event.target.value)} placeholder="Agnes" /></label><label>Modelo<input value={draft.model} onChange={(event) => update("model", event.target.value)} placeholder="agnes-3.0-flash" /></label><label className="field-wide">URL da API<input value={draft.base_url} onChange={(event) => update("base_url", event.target.value)} placeholder="https://endpoint-real/v1" /></label><label>Chave API<input type="password" autoComplete="new-password" value={draft.api_key} onChange={(event) => update("api_key", event.target.value)} placeholder={selected?.credential_configured ? "Chave protegida · deixe vazio para manter" : "cpk… ou outra chave do provedor"} /><small>A chave nunca é devolvida à interface.</small></label></div><details className="advanced-settings"><summary>Configurações avançadas</summary><div className="cognitive-form"><label>Adaptador<select value={draft.adapter} onChange={(event) => update("adapter", event.target.value)}><option value="openai_chat">OpenAI Compatible</option><option value="ollama">Ollama local</option></select></label><label>Variável de ambiente<input value={draft.credential_env} onChange={(event) => update("credential_env", event.target.value)} placeholder="opcional" /></label><label>Temperatura<input type="number" min="0" max="2" step="0.1" value={draft.temperature} onChange={(event) => update("temperature", event.target.value)} /></label><label>Limite de saída<input type="number" min="256" step="256" value={draft.max_output_tokens} onChange={(event) => update("max_output_tokens", event.target.value)} /></label><label>Timeout (s)<input type="number" min="1" step="1" value={draft.timeout} onChange={(event) => update("timeout", event.target.value)} /></label></div></details><div className="settings-actions"><button className="new-mission" onClick={() => void saveTestActivate()} disabled={saving}><Check size={15} aria-hidden="true" />{saving ? "Verificando…" : "Salvar, testar e ativar"}</button></div>{feedback && <p className="settings-feedback">{feedback}</p>}</section>}
       {area === "personality" && <section className="settings-area-section identity-settings"><div className="settings-subhead"><div><span className="section-kicker">Personalidade</span><h3>Como o assistente deve acompanhar você</h3></div><span className="settings-badge">persistente</span></div><div className="cognitive-form"><label>Nome do proprietário<input value={identityDraft.owner_name} onChange={(event) => setIdentityDraft((current) => ({ ...current, owner_name: event.target.value }))} placeholder="Seu nome" /></label><label>Nome do assistente<input value={identityDraft.assistant_name} onChange={(event) => setIdentityDraft((current) => ({ ...current, assistant_name: event.target.value }))} placeholder="Nome do assistente" /></label><label>Memória pessoal<select value={identityDraft.memory_enabled ? "on" : "off"} onChange={(event) => setIdentityDraft((current) => ({ ...current, memory_enabled: event.target.value === "on" }))}><option value="on">Ativada · SQLite</option><option value="off">Desativada</option></select></label><label className="field-wide">Prompt de identidade<textarea rows={10} value={identityDraft.prompt} onChange={(event) => setIdentityDraft((current) => ({ ...current, prompt: event.target.value }))} /></label></div><div className="settings-actions"><button className="new-mission" onClick={() => void saveIdentity()}><Check size={15} aria-hidden="true" />Salvar personalidade</button></div>{feedback && <p className="settings-feedback">{feedback}</p>}</section>}
       {area === "memory" && <section className="settings-area-section memory-settings"><div className="settings-subhead"><div><span className="section-kicker">Conhecimento pessoal</span><h3>Memórias registradas</h3></div><span className="event-count">{config.memories.length} itens</span></div><MemoryList memories={config.memories} onSaved={onSaved} /></section>}
       {area === "voice" && <VoiceSettings config={voice} controller={voiceController} onSaved={onVoiceSaved} />}
       {area === "executors" && <ExecutorsSettings config={executors} onSaved={onExecutorsSaved} />}
     </section>
+  );
+}
+
+function BottomDock({ view, fontScale, detailsOpen, onView, onHistory, onDeliveries, onDetails, onDelete, onFontScaleToggle }: { view: View; fontScale: "normal" | "large"; detailsOpen: boolean; onView: (view: View) => void; onHistory: () => void; onDeliveries: () => void; onDetails: () => void; onDelete: () => void; onFontScaleToggle: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const itemClass = (active: boolean) => `dock-item${active ? " active" : ""}`;
+  return (
+    <nav className="bottom-dock" aria-label="Acessos rápidos">
+      <div className="dock-inner">
+        <button className={itemClass(view === "mission")} onClick={() => onView("mission")} aria-label="Operação"><Inbox size={15} aria-hidden="true" /><span>Operação</span></button>
+        <button className="dock-item" onClick={onHistory} aria-label="Histórico"><History size={15} aria-hidden="true" /><span>Histórico</span></button>
+        <button className="dock-item" onClick={onDeliveries} aria-label="Entregas"><Archive size={15} aria-hidden="true" /><span>Entregas</span></button>
+        <button className={itemClass(view === "specialties")} onClick={() => onView("specialties")} aria-label="Ferramentas profissionais"><LayoutGrid size={15} aria-hidden="true" /><span>Ferramentas</span></button>
+        <button className={itemClass(view === "settings")} onClick={() => onView("settings")} aria-label="Configurações"><Settings2 size={15} aria-hidden="true" /><span>Configurações</span></button>
+        <button className="dock-item dock-more" onClick={() => setExpanded((current) => !current)} aria-expanded={expanded} aria-label={expanded ? "Ocultar mais acessos" : "Mostrar mais acessos"}><MoreHorizontal size={16} aria-hidden="true" /><span>Mais</span></button>
+      </div>
+      {expanded && <div className="dock-secondary" role="group" aria-label="Acessos adicionais">
+        <button className={itemClass(view === "decisions")} onClick={() => onView("decisions")}><ListChecks size={14} aria-hidden="true" />Decisões</button>
+        <button className={itemClass(view === "knowledge")} onClick={() => onView("knowledge")}><BookOpen size={14} aria-hidden="true" />Conhecimento</button>
+        <button className="dock-item" onClick={onDetails} aria-pressed={detailsOpen}><Code2 size={14} aria-hidden="true" />Detalhes técnicos</button>
+        <button className="dock-item" onClick={onFontScaleToggle} aria-pressed={fontScale === "large"}><Type size={14} aria-hidden="true" />Texto {fontScale === "large" ? "maior" : "padrão"}</button>
+        <button className="dock-item dock-danger" onClick={onDelete}><Trash2 size={14} aria-hidden="true" />Excluir conversa</button>
+      </div>}
+    </nav>
   );
 }
 
@@ -1222,11 +1281,11 @@ function SetupPanel({ config, onSaved }: { config: CognitiveConfig; onSaved: (co
   return <section className="setup-panel"><div className="setup-mark">M</div><span className="section-kicker">Primeira configuração</span><h2>Bem-vindo ao MELO ONE</h2><p className="setup-lead">Sua inteligência pessoal de trabalho. Vamos preparar o ambiente em poucos passos.</p><div className="setup-progress" aria-label={`Etapa ${Math.min(step, 3)} de 3`}>{[1, 2, 3].map((item) => <span key={item} className={item <= step ? "active" : ""} />)}</div>{step === 1 && <div className="setup-step"><h3>Como devemos chamar você?</h3><label>Seu nome<input autoFocus value={ownerName} onChange={(event) => setOwnerName(event.target.value)} placeholder="Seu nome" /></label><button className="new-mission" onClick={() => continueTo(2)}>Continuar<ChevronRight size={15} aria-hidden="true" /></button></div>}{step === 2 && <div className="setup-step"><h3>Qual nome deseja dar ao seu assistente?</h3><label>Nome do assistente<input autoFocus value={assistantName} onChange={(event) => setAssistantName(event.target.value)} placeholder="Jarvis" /></label><button className="new-mission" onClick={() => continueTo(3)}>Continuar<ChevronRight size={15} aria-hidden="true" /></button></div>}{step === 3 && <div className="setup-step"><h3>Configure sua inteligência artificial</h3><div className="cognitive-form"><label>Provedor<input value={draft.name} onChange={(event) => update("name", event.target.value)} placeholder="Agnes" /></label><label>Modelo<input value={draft.model} onChange={(event) => update("model", event.target.value)} placeholder="agnes-3.0-flash" /></label><label className="field-wide">URL da API<input value={draft.base_url} onChange={(event) => update("base_url", event.target.value)} placeholder="https://endpoint-real/v1" /></label><label className="field-wide">Chave API<input type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={existing?.credential_configured ? "Chave protegida · deixe vazio para manter" : "Informe a chave do provedor"} /><small>A chave será protegida no computador e nunca aparece no histórico.</small></label></div><button className="new-mission" onClick={() => void configure()} disabled={saving}><Check size={15} aria-hidden="true" />{saving ? "Preparando ambiente…" : "Salvar, testar e preparar"}</button></div>}{feedback && <p className="settings-feedback setup-feedback">{feedback}</p>}<p className="setup-note">Você não precisa conhecer Python, Node.js, SQLite ou comandos de terminal para começar.</p></section>;
 }
 
-function SupportPanel({ kind, cognitive, voice, executors, voiceController, missions, requests, authorizationBusy, onCognitiveSaved, onExecutorsSaved, onVoiceSaved, onDecide, onSelectMission }: { kind: Exclude<View, "mission">; cognitive: CognitiveConfig | null; voice: VoiceConfig | null; executors: ExecutorConfig | null; voiceController: VoiceController; missions: Mission[]; requests: CapabilityRequest[]; authorizationBusy: boolean; onCognitiveSaved: (config: CognitiveConfig) => void; onExecutorsSaved: (config: ExecutorConfig) => void; onVoiceSaved: (config: VoiceConfig) => void; onDecide: (request: CapabilityRequest, decision: "approve" | "reject") => void; onSelectMission: (missionId: string) => void }) {
+function SupportPanel({ kind, cognitive, voice, executors, voiceController, theme, fontScale, missions, requests, authorizationBusy, onThemeToggle, onFontScaleToggle, onCognitiveSaved, onExecutorsSaved, onVoiceSaved, onDecide, onSelectMission }: { kind: Exclude<View, "mission">; cognitive: CognitiveConfig | null; voice: VoiceConfig | null; executors: ExecutorConfig | null; voiceController: VoiceController; theme: Theme; fontScale: "normal" | "large"; missions: Mission[]; requests: CapabilityRequest[]; authorizationBusy: boolean; onThemeToggle: () => void; onFontScaleToggle: () => void; onCognitiveSaved: (config: CognitiveConfig) => void; onExecutorsSaved: (config: ExecutorConfig) => void; onVoiceSaved: (config: VoiceConfig) => void; onDecide: (request: CapabilityRequest, decision: "approve" | "reject") => void; onSelectMission: (missionId: string) => void }) {
   if (kind === "specialties") return <section className="support-panel"><div className="support-intro"><span className="section-kicker">Capacidades disponíveis</span><h2>Especialidades que o executor pode consultar</h2><p>O catálogo configurado permanece opcional; o MELO ONE encaminha o pedido ao executor real.</p></div><div className="specialty-grid"><div><Sparkles size={18} aria-hidden="true" /><strong>Desenvolvimento</strong><span>software, automação e testes</span></div><div><LayoutGrid size={18} aria-hidden="true" /><strong>Design</strong><span>interfaces, composição e UX</span></div><div><History size={18} aria-hidden="true" /><strong>Pesquisa</strong><span>fontes, síntese e validação</span></div><div><Code2 size={18} aria-hidden="true" /><strong>Literatura</strong><span>roteiro, texto e continuidade</span></div></div></section>;
   if (kind === "decisions") return <DecisionCenter missions={missions} requests={requests} authorizationBusy={authorizationBusy} onDecide={onDecide} onSelectMission={onSelectMission} />;
   if (kind === "knowledge") return <KnowledgeCenter />;
-  return <CognitiveSettings config={cognitive} voice={voice} executors={executors} voiceController={voiceController} onSaved={onCognitiveSaved} onExecutorsSaved={onExecutorsSaved} onVoiceSaved={onVoiceSaved} />;
+  return <CognitiveSettings config={cognitive} voice={voice} executors={executors} voiceController={voiceController} theme={theme} fontScale={fontScale} onThemeToggle={onThemeToggle} onFontScaleToggle={onFontScaleToggle} onSaved={onCognitiveSaved} onExecutorsSaved={onExecutorsSaved} onVoiceSaved={onVoiceSaved} />;
 }
 
 function App() {
@@ -1234,6 +1293,16 @@ function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [view, setView] = useState<View>("mission");
   const [theme, setTheme] = useState<Theme>(() => window.localStorage.getItem("melo-one-theme") === "light" ? "light" : "dark");
+  const [fontScale, setFontScale] = useState<"normal" | "large">(() => window.localStorage.getItem("melo-one-font-scale") === "large" ? "large" : "normal");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.localStorage.getItem("melo-one-sidebar-collapsed") === "true");
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    const stored = Number(window.localStorage.getItem("melo-one-sidebar-width"));
+    return Number.isFinite(stored) ? Math.min(360, Math.max(184, stored)) : 224;
+  });
+  const [railWidth, setRailWidth] = useState(() => {
+    const stored = Number(window.localStorage.getItem("melo-one-rail-width"));
+    return Number.isFinite(stored) ? Math.min(420, Math.max(270, stored)) : 304;
+  });
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [capabilityRequests, setCapabilityRequests] = useState<CapabilityRequest[]>([]);
@@ -1269,6 +1338,23 @@ function App() {
     window.localStorage.setItem("melo-one-theme", theme);
   }, [theme]);
 
+  useEffect(() => {
+    document.documentElement.dataset.fontScale = fontScale;
+    window.localStorage.setItem("melo-one-font-scale", fontScale);
+  }, [fontScale]);
+
+  useEffect(() => {
+    window.localStorage.setItem("melo-one-sidebar-collapsed", String(sidebarCollapsed));
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    window.localStorage.setItem("melo-one-sidebar-width", String(sidebarWidth));
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    window.localStorage.setItem("melo-one-rail-width", String(railWidth));
+  }, [railWidth]);
+
   const refreshMissions = useCallback(async () => {
     try {
       const response = await api.listMissions();
@@ -1278,7 +1364,6 @@ function App() {
         initialSelection.current = true;
         if (response.missions[0]) {
           setSelectedId(response.missions[0].mission_id);
-          setMissionRailOpen(true);
         }
       }
     } catch (cause) {
@@ -1400,12 +1485,12 @@ function App() {
       setError(cause instanceof Error ? cause.message : "Não foi possível excluir a conversa.");
     }
   }, [conversationId, startNewConversation, voice.reset]);
-  const onSelect = useCallback((id: string) => { if (id) { setSelectedId(id); setView("mission"); setMissionRailOpen(true); } }, []);
+  const onSelect = useCallback((id: string) => { if (id) { setSelectedId(id); setView("mission"); setMissionRailOpen(false); } }, []);
   const onMissionCreated = useCallback((mission: Mission) => {
     setMissions((current) => [mission, ...current.filter((item) => item.mission_id !== mission.mission_id)]);
     setSelectedId(mission.mission_id);
     setView("mission");
-    setMissionRailOpen(true);
+    setMissionRailOpen(false);
   }, []);
   const onCognitiveSaved = useCallback((config: CognitiveConfig) => {
     setCognitive(config);
@@ -1475,22 +1560,83 @@ function App() {
     }
   }, [selectedMission]);
 
+  const onSidebarResizeStart = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (sidebarCollapsed) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = sidebarWidth;
+    const move = (moveEvent: PointerEvent) => setSidebarWidth(Math.min(360, Math.max(184, startWidth + moveEvent.clientX - startX)));
+    const stop = () => {
+      document.body.classList.remove("is-resizing");
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+    };
+    document.body.classList.add("is-resizing");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop, { once: true });
+  }, [sidebarCollapsed, sidebarWidth]);
+  const onSidebarResizeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    setSidebarWidth((current) => Math.min(360, Math.max(184, current + (event.key === "ArrowRight" ? 16 : -16))));
+  }, []);
+  const onRailResizeStart = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = railWidth;
+    const move = (moveEvent: PointerEvent) => setRailWidth(Math.min(420, Math.max(270, startWidth - (moveEvent.clientX - startX))));
+    const stop = () => {
+      document.body.classList.remove("is-resizing");
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+    };
+    document.body.classList.add("is-resizing");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop, { once: true });
+  }, [railWidth]);
+  const onRailResizeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    setRailWidth((current) => Math.min(420, Math.max(270, current + (event.key === "ArrowLeft" ? 16 : -16))));
+  }, []);
+  const onHistory = useCallback(() => {
+    setView("mission");
+    if (missions[0]) setSelectedId(missions[0].mission_id);
+    setMissionRailOpen(false);
+  }, [missions]);
+  const onDeliveries = useCallback(() => {
+    setView("mission");
+    const latestDelivery = missions.find((mission) => producedDelivery(mission));
+    if (latestDelivery) setSelectedId(latestDelivery.mission_id);
+    setMissionRailOpen(false);
+  }, [missions]);
+  const onView = useCallback((nextView: View) => {
+    setView(nextView);
+    if (nextView !== "mission") setMissionRailOpen(false);
+  }, []);
+  const shellStyle = {
+    "--sidebar-width": sidebarCollapsed ? "72px" : `${sidebarWidth}px`,
+    "--rail-width": `${railWidth}px`,
+  } as CSSProperties;
+
   return (
-    <div className={missionRailOpen ? "app-shell" : "app-shell rail-collapsed"}>
-      <Sidebar missions={missions} selectedId={selectedId} view={view} onNew={onNew} onSelect={onSelect} onView={setView} />
+    <div className={`app-shell ${missionRailOpen ? "rail-open" : "rail-collapsed"} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`} style={shellStyle}>
+      <Sidebar missions={missions} selectedId={selectedId} view={view} collapsed={sidebarCollapsed} onNew={onNew} onSelect={onSelect} onView={onView} onToggle={() => setSidebarCollapsed((current) => !current)} onResizeStart={onSidebarResizeStart} onResizeKeyDown={onSidebarResizeKeyDown} />
       <main className="workspace">
-        <MissionHeader mission={selectedMission} cognitive={cognitive} theme={theme} missionRailOpen={missionRailOpen} onDetails={() => setShowDetails((current) => !current)} onMissionRailToggle={() => setMissionRailOpen((current) => !current)} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} />
+        <MissionHeader mission={selectedMission} cognitive={cognitive} theme={theme} missionRailOpen={missionRailOpen} detailsOpen={showDetails} onDetails={() => setShowDetails((current) => !current)} onMissionRailToggle={() => setMissionRailOpen((current) => !current)} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} />
         {error && <div className="connection-banner"><CircleHelp size={16} aria-hidden="true" /><span>{error}</span><button onClick={() => void refreshMissions()}><Zap size={14} aria-hidden="true" />Tentar novamente</button></div>}
-        {loading || !conversationReady ? <div className="loading-state"><div className="splash-mark">M</div><strong>MELO ONE</strong><span>Compreende. Aprende. Executa. Evolui.</span><small>Conectando ao workspace local…</small><div className="loading-orbit" /></div> : needsSetup ? <SetupPanel config={cognitive!} onSaved={onCognitiveSaved} /> : view !== "mission" ? <SupportPanel kind={view} cognitive={cognitive} voice={voiceConfig} executors={executors} voiceController={voice} missions={missions} requests={decisionRequests} authorizationBusy={authorizationBusy} onCognitiveSaved={onCognitiveSaved} onExecutorsSaved={setExecutors} onVoiceSaved={setVoiceConfig} onDecide={onCapabilityDecision} onSelectMission={onSelect} /> : <>
+        {loading || !conversationReady ? <div className="loading-state"><div className="splash-mark">M</div><strong>MELO ONE</strong><span>Compreende. Aprende. Executa. Evolui.</span><small>Conectando ao workspace local…</small><div className="loading-orbit" /></div> : needsSetup ? <SetupPanel config={cognitive!} onSaved={onCognitiveSaved} /> : view !== "mission" ? <SupportPanel kind={view} cognitive={cognitive} voice={voiceConfig} executors={executors} voiceController={voice} theme={theme} fontScale={fontScale} missions={missions} requests={decisionRequests} authorizationBusy={authorizationBusy} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} onFontScaleToggle={() => setFontScale((current) => current === "normal" ? "large" : "normal")} onCognitiveSaved={onCognitiveSaved} onExecutorsSaved={setExecutors} onVoiceSaved={setVoiceConfig} onDecide={onCapabilityDecision} onSelectMission={onSelect} /> : <>
           <section className={`conversation-panel ${selectedMission && producedDelivery(selectedMission) ? "conversation-panel-completed" : ""}`}>
-            <div className="conversation-topline"><div><span className="live-indicator"><span />{conversationLabel(selectedMission)}</span><p>{selectedMission ? missionSummary(selectedMission) : "Converse naturalmente. O MELO ONE decide quando um pedido precisa de execução."}</p></div><div className="conversation-actions">{selectedMission && <StatusPill status={selectedMission.status} qualityStatus={selectedMission.quality_status} />}{selectedMission?.quality_status === "REJECTED" && <button className="details-button" onClick={() => void onReevaluateMission()} disabled={qualityBusy} title="Reavalia os arquivos já produzidos sem iniciar nova produção">{qualityBusy ? "Reavaliando…" : "Reavaliar entrega"}</button>}<button className="details-button conversation-delete" onClick={() => void onDeleteConversation()} title="Exclui somente as mensagens desta conversa"><Trash2 size={14} aria-hidden="true" />Excluir conversa</button></div></div>
+            <div className="conversation-context" aria-live={selectedMission ? "polite" : undefined}><div className="conversation-context-main"><JarvisPresence mission={selectedMission} /><div><strong>{assistantName}</strong>{selectedMission && <p>{missionSummary(selectedMission)}</p>}</div></div><div className="conversation-actions">{selectedMission && <StatusPill status={selectedMission.status} qualityStatus={selectedMission.quality_status} />}{selectedMission?.quality_status === "REJECTED" && <button className="details-button" onClick={() => void onReevaluateMission()} disabled={qualityBusy} title="Reavalia os arquivos já produzidos sem iniciar nova produção">{qualityBusy ? "Reavaliando…" : "Reavaliar entrega"}</button>}</div></div>
             {pendingCapabilityRequest && <CapabilityRequestCard request={pendingCapabilityRequest} busy={authorizationBusy} onDecide={(decision) => void onCapabilityDecision(pendingCapabilityRequest, decision)} />}
-             <MissionRuntime key={`${conversationId}-${conversationReady ? "ready" : "loading"}`} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} mission={selectedMission} artifacts={artifacts} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} onConversationUpdated={onConversationUpdated} />
+              <MissionRuntime key={conversationId} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} mission={selectedMission} artifacts={artifacts} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} onConversationUpdated={onConversationUpdated} />
           </section>
           {showDetails && <TechnicalDetails events={events} mission={selectedMission} artifacts={artifacts} />}
         </>}
+        <BottomDock view={view} fontScale={fontScale} detailsOpen={showDetails} onView={onView} onHistory={onHistory} onDeliveries={onDeliveries} onDetails={() => setShowDetails((current) => !current)} onDelete={() => void onDeleteConversation()} onFontScaleToggle={() => setFontScale((current) => current === "normal" ? "large" : "normal")} />
       </main>
-      <MissionTrack mission={selectedMission} artifacts={artifacts} onOpenFolder={onOpenFolder} onCancel={() => void onCancelMission()} onRecover={() => void onRecoverMission()} />
+      {missionRailOpen && <button className="rail-backdrop" aria-label="Fechar acompanhamento da missão" onClick={() => setMissionRailOpen(false)} />}
+      <MissionTrack mission={selectedMission} artifacts={artifacts} onOpenFolder={onOpenFolder} onCancel={() => void onCancelMission()} onRecover={() => void onRecoverMission()} onResizeStart={onRailResizeStart} onResizeKeyDown={onRailResizeKeyDown} />
     </div>
   );
 }
