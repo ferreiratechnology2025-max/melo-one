@@ -107,6 +107,32 @@ class MissionBrokerTests(unittest.TestCase):
             finally:
                 broker.close()
 
+    def test_artifacts_expose_sha256_and_skip_empty_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("validar integridade de entrega")
+                workspace = Path(mission["workspace"])
+                (workspace / "empty.txt").write_bytes(b"")
+                (workspace / "delivery.txt").write_text("entrega", encoding="utf-8")
+                artifacts = broker.artifacts(mission["mission_id"])
+                self.assertEqual(["delivery.txt"], [item["path"] for item in artifacts])
+                self.assertEqual(64, len(artifacts[0]["sha256"]))
+            finally:
+                broker.close()
+
+    def test_mission_conversation_association_survives_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, root / "state.db", codex_path="missing-codex")
+            try:
+                mission = broker.submit("associar missão à conversa")
+                broker.append_conversation_message("jarvis-one", "assistant", "missão registrada", mission["mission_id"])
+                self.assertEqual("jarvis-one", broker.conversation_for_mission(mission["mission_id"]))
+            finally:
+                broker.close()
+
     def test_prompt_preserves_scope_and_no_external_service_instruction(self):
         prompt = MissionBroker._prompt("crie um programa")
         self.assertIn("crie um programa", prompt)
@@ -185,6 +211,20 @@ class MissionBrokerTests(unittest.TestCase):
             finally:
                 restored.close()
 
+    def test_executor_selection_context_uses_cached_fast_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broker = MissionBroker(Path(directory), Path(directory) / "state.db", codex_path="missing-codex")
+            try:
+                with patch.object(broker, "_claude_info", side_effect=AssertionError("slow probe")), \
+                     patch.object(broker, "_cline_info", side_effect=AssertionError("slow probe")), \
+                     patch.object(broker, "_goose_info", side_effect=AssertionError("slow probe")), \
+                     patch.object(broker, "_hermes_info", side_effect=AssertionError("slow probe")), \
+                     patch.object(broker, "_command_version", side_effect=AssertionError("slow probe")):
+                    context = broker.executor_selection_context()
+                self.assertEqual({"codex", "opencode", "claude_code", "cline", "goose", "hermes"}, {item["id"] for item in context["executors"]})
+            finally:
+                broker.close()
+
     def test_executor_validation_requires_execution_and_is_bound_to_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -232,7 +272,7 @@ class MissionBrokerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             broker = MissionBroker(root, root / "state.db", cline_path=sys.executable)
-            broker._cline_info = lambda: {
+            broker._cline_info_cache = {
                 "version": "test",
                 "provider": "agnes",
                 "model": "agnes-3.0-flash",
@@ -295,7 +335,7 @@ class MissionBrokerTests(unittest.TestCase):
                 cline_path=sys.executable,
                 goose_path="missing-goose",
             )
-            broker._cline_info = lambda: {
+            broker._cline_info_cache = {
                 "version": "test",
                 "provider": "agnes",
                 "model": "agnes-3.0-flash",

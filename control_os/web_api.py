@@ -4,13 +4,15 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from .capability_catalog import CapabilityCatalog
 from .cognitive import CognitiveAssistant
 from .mission_broker import MissionBroker
 from .mcp_server import JarvisMcp
@@ -41,7 +43,8 @@ class RequestError(Exception):
 
 
 class JarvisHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+    daemon_threads = False
+    block_on_close = True
     allow_reuse_address = True
 
     def __init__(self, address, handler, broker: MissionBroker, static_root: Path, cognitive: CognitiveAssistant | None = None):
@@ -49,6 +52,7 @@ class JarvisHTTPServer(ThreadingHTTPServer):
         self.broker = broker
         self.static_root = static_root.resolve()
         self.cognitive = cognitive
+        self.capability_catalog = getattr(cognitive, "capability_catalog", None) or CapabilityCatalog.default()
 
 
 class JarvisRequestHandler(BaseHTTPRequestHandler):
@@ -104,17 +108,33 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "service": "jarvis",
                     "executor": self.jarvis.broker.default_executor(),
-                    "executors": self.jarvis.broker.available_executors(),
-                    "traceability": self.jarvis.broker.operational_traceability(),
+                    "executors": self.jarvis.broker.available_executors(probe=False),
+                    "traceability": self.jarvis.broker.operational_traceability(probe=False),
                 })
                 return
             if parts == ["api", "traceability"]:
                 self._json(self.jarvis.broker.operational_traceability())
                 return
             if parts == ["api", "executors"]:
+                query = parse_qs(urlparse(self.path).query)
+                probe = query.get("probe", ["false"])[0].casefold() in {"1", "true", "yes"}
                 self._json({
-                    "executors": self.jarvis.broker.available_executors(),
+                    "executors": self.jarvis.broker.available_executors(probe=probe),
                     "default": self.jarvis.broker.default_executor(),
+                })
+                return
+            if parts == ["api", "capabilities"]:
+                query = parse_qs(urlparse(self.path).query)
+                capabilities = self.jarvis.capability_catalog.list(
+                    query.get("q", [""])[0],
+                    query.get("category", [""])[0],
+                    query.get("state", [""])[0],
+                )
+                self._json({
+                    "capabilities": capabilities,
+                    "count": len(capabilities),
+                    "manifest_sha256": self.jarvis.capability_catalog.manifest_sha256,
+                    "read_only": True,
                 })
                 return
             if parts == ["api", "voice", "config"]:
@@ -135,6 +155,18 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 if not self.jarvis.cognitive:
                     raise RequestError("camada cognitiva não configurada", 503)
                 self._json(self.jarvis.cognitive.public_config())
+                return
+            if parts == ["api", "cognitive", "conversations", "latest"]:
+                self._json({"conversation_id": self.jarvis.broker.cognitive_setting("ui.active_conversation_id", "") or ""})
+                return
+            if len(parts) == 4 and parts[:3] == ["api", "cognitive", "drafts"]:
+                conversation_id = parts[3]
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", conversation_id):
+                    raise RequestError("identificador de conversa inválido", 400)
+                self._json({"text": self.jarvis.broker.cognitive_setting(f"ui.draft.{conversation_id}", "") or ""})
+                return
+            if parts[:3] == ["api", "cognitive", "missions"] and len(parts) == 5 and parts[4] == "conversation":
+                self._json({"conversation_id": self.jarvis.broker.conversation_for_mission(parts[3])})
                 return
             if len(parts) == 4 and parts[:2] == ["api", "missions"] and parts[3] == "capability-requests":
                 self._json({"requests": self.jarvis.broker.capability_requests(parts[2])})
@@ -302,6 +334,24 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 if not self.jarvis.cognitive:
                     raise RequestError("camada cognitiva não configurada", 503)
                 self._json(self.jarvis.cognitive.delete_conversation(parts[3]))
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "cognitive", "conversations"] and parts[4] == "activate":
+                conversation_id = parts[3]
+                if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", conversation_id):
+                    raise RequestError("identificador de conversa inválido", 400)
+                self.jarvis.broker.set_cognitive_setting("ui.active_conversation_id", conversation_id)
+                self._json({"conversation_id": conversation_id})
+                return
+            if len(parts) == 4 and parts[:3] == ["api", "cognitive", "drafts"]:
+                conversation_id = parts[3]
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", conversation_id):
+                    raise RequestError("identificador de conversa inválido", 400)
+                payload = self._read_json()
+                text = payload.get("text", "")
+                if not isinstance(text, str) or len(text) > 100_000:
+                    raise RequestError("rascunho inválido", 400)
+                self.jarvis.broker.set_cognitive_setting(f"ui.draft.{conversation_id}", text)
+                self._json({"text": text})
                 return
             if parts == ["api", "cognitive", "profiles"]:
                 if not self.jarvis.cognitive:

@@ -69,6 +69,7 @@ export type Artifact = {
   path: string;
   location: string;
   size: number;
+  sha256?: string;
   mime: string;
   role?: "primary" | "supporting" | string;
   is_primary?: boolean;
@@ -115,6 +116,30 @@ export type LearnedKnowledge = {
   approved_at: string;
   created_at: string;
   active: boolean;
+};
+
+export type CapabilityRecord = {
+  capability_id: string;
+  name: string;
+  category: string;
+  description: string;
+  directory: string | null;
+  project_state: string;
+  capability_state: string;
+  executor_state: string;
+  purpose: string;
+  examples: string[];
+  instructions: string[];
+  dependencies: string[];
+  requirements: string[];
+  entrypoints: string[];
+  formats_supported: string[];
+  validation: string[];
+  permissions: string[];
+  limitations: string[];
+  related_capabilities: string[];
+  docs: string[];
+  discovery: { directory_exists: boolean; docs_present: string[]; docs_missing: string[]; checked_read_only: boolean };
 };
 
 export type CognitiveProfile = {
@@ -288,6 +313,7 @@ export const api = {
     body: JSON.stringify({ note }),
   }),
   getKnowledge: () => request<{ knowledge: LearnedKnowledge[] }>("/api/knowledge"),
+  getCapabilities: () => request<{ capabilities: CapabilityRecord[]; count: number; manifest_sha256: string; read_only: boolean }>("/api/capabilities"),
   editKnowledge: (knowledgeId: string, changes: Pick<LearnedKnowledge, "title" | "kind" | "summary">) => request<{ knowledge: LearnedKnowledge }>(`/api/knowledge/${encodeURIComponent(knowledgeId)}/edit`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -295,7 +321,16 @@ export const api = {
   }),
   deactivateKnowledge: (knowledgeId: string) => request<{ knowledge: LearnedKnowledge }>(`/api/knowledge/${encodeURIComponent(knowledgeId)}/deactivate`, { method: "POST" }),
   getCognitiveConfig: () => request<CognitiveConfig>("/api/cognitive/config"),
+  getLatestConversation: () => request<{ conversation_id: string }>("/api/cognitive/conversations/latest"),
   getConversation: (conversationId: string) => request<{ messages: CognitiveMessage[] }>(`/api/cognitive/conversations/${encodeURIComponent(conversationId)}`),
+  getConversationForMission: (missionId: string) => request<{ conversation_id: string | null }>(`/api/cognitive/missions/${encodeURIComponent(missionId)}/conversation`),
+  activateConversation: (conversationId: string) => request<{ conversation_id: string }>(`/api/cognitive/conversations/${encodeURIComponent(conversationId)}/activate`, { method: "POST" }),
+  getConversationDraft: (conversationId: string) => request<{ text: string }>(`/api/cognitive/drafts/${encodeURIComponent(conversationId)}`),
+  saveConversationDraft: (conversationId: string, text: string) => request<{ text: string }>(`/api/cognitive/drafts/${encodeURIComponent(conversationId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  }),
   deleteConversation: (conversationId: string) => request<{ conversation_id: string; deleted: number }>(`/api/cognitive/conversations/${encodeURIComponent(conversationId)}/delete`, { method: "POST" }),
   getVoiceConfig: () => request<VoiceConfig>("/api/voice/config"),
   updateVoiceConfig: (config: Record<string, unknown>) => request<VoiceConfig>("/api/voice/config", {

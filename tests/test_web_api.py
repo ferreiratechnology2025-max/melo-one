@@ -1,4 +1,6 @@
 import json
+import base64
+import hashlib
 import threading
 import unittest
 from pathlib import Path
@@ -13,6 +15,69 @@ from control_os.web_api import JarvisHTTPServer, JarvisRequestHandler
 
 
 class WebApiTests(unittest.TestCase):
+    def test_capability_catalog_route_is_read_only_and_filterable(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, db_path=root / "data" / "missions.db", codex_path="codex-not-installed")
+            static_root = root / "ui" / "dist"
+            static_root.mkdir(parents=True)
+            server = JarvisHTTPServer(("127.0.0.1", 0), JarvisRequestHandler, broker, static_root)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urlopen(base + "/api/capabilities?q=voz", timeout=3) as response:
+                    payload = json.loads(response.read())
+                self.assertTrue(payload["read_only"])
+                self.assertGreaterEqual(payload["count"], 2)
+                self.assertIn("Ferreira Voice", {item["name"] for item in payload["capabilities"]})
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                broker.close()
+
+    def test_conversation_identity_and_draft_routes_persist(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, db_path=root / "data" / "missions.db", codex_path="codex-not-installed")
+            static_root = root / "ui" / "dist"
+            static_root.mkdir(parents=True)
+            server = JarvisHTTPServer(("127.0.0.1", 0), JarvisRequestHandler, broker, static_root)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                activate = Request(
+                    base + "/api/cognitive/conversations/jarvis-test/activate",
+                    data=b"{}",
+                    method="POST",
+                )
+                with urlopen(activate, timeout=3) as response:
+                    self.assertEqual(json.loads(response.read())["conversation_id"], "jarvis-test")
+                with urlopen(base + "/api/cognitive/conversations/latest", timeout=3) as response:
+                    self.assertEqual(json.loads(response.read())["conversation_id"], "jarvis-test")
+                mission = broker.submit("associar missão pela API")
+                broker.append_conversation_message("jarvis-test", "assistant", "missão associada", mission["mission_id"])
+                with urlopen(base + f"/api/cognitive/missions/{mission['mission_id']}/conversation", timeout=3) as response:
+                    self.assertEqual(json.loads(response.read())["conversation_id"], "jarvis-test")
+
+                save = Request(
+                    base + "/api/cognitive/drafts/jarvis-test",
+                    data=json.dumps({"text": "rascunho"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(save, timeout=3) as response:
+                    self.assertEqual(json.loads(response.read())["text"], "rascunho")
+                with urlopen(base + "/api/cognitive/drafts/jarvis-test", timeout=3) as response:
+                    self.assertEqual(json.loads(response.read())["text"], "rascunho")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                broker.close()
+
     def test_health_mission_submission_and_artifact_listing(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -180,6 +245,51 @@ class WebApiTests(unittest.TestCase):
                     urlopen(request, timeout=3)
                 self.assertEqual(context.exception.code, 409)
                 self.assertIn("consumir tokens", context.exception.read().decode())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                broker.close()
+
+    def test_isolated_delivery_fixture_preserves_attachment_refs_and_bytes(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = MissionBroker(root, db_path=root / "data" / "missions.db", codex_path="codex-not-installed")
+            static_root = root / "ui" / "dist"
+            static_root.mkdir(parents=True)
+            server = JarvisHTTPServer(("127.0.0.1", 0), JarvisRequestHandler, broker, static_root)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                mission = broker.submit("homologar entrega isolada")
+                attachment = b"fixture-input"
+                self.assertEqual(
+                    broker.save_attachments(mission["mission_id"], [{"name": "entrada.txt", "data": base64.b64encode(attachment).decode()}]),
+                    ["attachments/entrada.txt"],
+                )
+                workspace = Path(mission["workspace"])
+                (workspace / "artifacts").mkdir()
+                delivered = b"fixture-delivery"
+                (workspace / "renders").mkdir()
+                (workspace / "renders" / "final.txt").write_bytes(delivered)
+                (workspace / "artifacts" / "publish_log.json").write_text(
+                    json.dumps({"entries": [{"status": "exported", "export_path": "renders/final.txt"}]}),
+                    encoding="utf-8",
+                )
+
+                with urlopen(base + f"/api/missions/{mission['mission_id']}/artifacts", timeout=3) as response:
+                    listed = json.loads(response.read())["artifacts"]
+                final = next(item for item in listed if item["path"] == "renders/final.txt")
+                self.assertTrue(final["is_primary"])
+                self.assertIn("artifacts/publish_log.json:export_path", final["delivery_evidence"])
+                self.assertEqual(hashlib.sha256(delivered).hexdigest(), hashlib.sha256((workspace / final["path"]).read_bytes()).hexdigest())
+                with urlopen(base + f"/api/missions/{mission['mission_id']}/artifacts/renders/final.txt", timeout=3) as response:
+                    self.assertEqual(response.read(), delivered)
+                range_request = Request(base + f"/api/missions/{mission['mission_id']}/artifacts/renders/final.txt", headers={"Range": "bytes=0-6"})
+                with urlopen(range_request, timeout=3) as response:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.read(), delivered[:7])
             finally:
                 server.shutdown()
                 server.server_close()

@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import subprocess
 import struct
 import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
 
+from .capability_catalog import CapabilityCatalog
 from .mission_broker import MissionBroker
 from .provider import ProviderError, provider_error_message
 from .provider_manager import ProviderManager, profile_template
@@ -21,11 +23,73 @@ SPECIALTIES = "audiovisual, áudio e voz, desenvolvimento, design, pesquisa, lit
 MEMORY_CATEGORIES = frozenset({"profile", "communication", "preference", "goal", "project", "decision", "constraint", "other"})
 EVALUATION_TOTAL_TEXT_LIMIT = 120_000
 EVALUATION_FILE_TEXT_LIMIT = 40_000
+RELATE_QUERY_TIMEOUT_SECONDS = 3
+HISTORICAL_EVIDENCE_SOURCES = (
+    ("openmontage_productions", Path("D:/OpenMontage/audit_artifacts/RELATORIO_PRODUCOES_EXISTENTES.md")),
+    ("openmontage_db_cooper_v2", Path("D:/OpenMontage/projects/piloto-hibrido-chatterbox-db-cooper-v2/reports/render_sync_report.md")),
+    ("openmontage_db_cooper_v3", Path("D:/OpenMontage/projects/piloto-hibrido-chatterbox-db-cooper-v3/reports/render_sync_report.md")),
+    ("openmontage_ferreira_commercial", Path("D:/OpenMontage/projects/ferreira-chamada-perdida-v2/reports/final_review_ferreira_chamada_perdida_v2.json")),
+    ("ferreira_commercial_video", Path("D:/videos_curtos/explainroo/productions/EXP-001/RELATORIO_EXP001.md")),
+    ("ferreira_voice_fv007", Path("D:/ferreira-voice/artifacts/fv007/FV007_RELATORIO.md")),
+    ("ace_music_validation", Path("D:/ACE-Music-Test/evidence/relatorio-final.md")),
+    ("melo_skills_production_rules", Path("D:/melo-skills/skills/explainroo/SKILL.md")),
+)
+
+HISTORICAL_FACTS = {
+    "openmontage": {
+        "source": "D:/OpenMontage/audit_artifacts/RELATORIO_PRODUCOES_EXISTENTES.md e relatórios V2/V3 preservados",
+        "records": [
+            "DB Cooper V2: render técnico H.264 1920x1080, 42,000 s, Remotion; pronto para avaliação humana.",
+            "DB Cooper V3: render técnico H.264 1920x1080, 36,900 s, Remotion; correções técnicas aplicadas e avaliação humana ainda indicada.",
+            "O inventário documental também registra Jornada do Café, Fase3 (café, dados e fotossíntese) e World in Numbers como produções ou renders preservados.",
+            "Ferreira Chamada Perdida V2: revisão final técnica aprovada, 56,19 s, com narração e música; a recomendação registrada é apresentar ao proprietário.",
+        ],
+    },
+    "ferreira_voice": {
+        "source": "D:/ferreira-voice/artifacts/fv007/FV007_RELATORIO.md",
+        "records": [
+            "FV-007 promoveu as três vozes PT-BR ICL aprovadas: voxcpm2_narradora_icl, voxcpm2_ancora_icl e voxcpm2_masculina_icl.",
+            "surpresa_feminina permanece como voz padrão aprovada; variantes x-vector foram rejeitadas.",
+            "A aprovação histórica não confirma que o serviço local esteja disponível agora.",
+        ],
+    },
+    "ace_music": {
+        "source": "D:/ACE-Music-Test/evidence/relatorio-final.md",
+        "records": [
+            "ACE Music V1 Flash foi aprovado com restrições para produção musical local dirigida e prototipagem, em RTX 3060, com serviço local.",
+            "Quatro faixas de validação originais foram geradas em FLAC estéreo 48 kHz, com 30,000 s confirmados por ffprobe.",
+            "Esses quatro arquivos são renders de validação de 30 s, não uma autorização para presumir disponibilidade atual nem faixas finais de duração comercial.",
+        ],
+    },
+    "explainroo": {
+        "source": "D:/videos_curtos/explainroo/productions/EXP-001/RELATORIO_EXP001.md",
+        "records": [
+            "Explainroo EXP-001 foi concluído como vídeo comercial de 60 s em 1920x1080, com Ferreira Voice, FFmpeg, legendas, mixagem e QA; a verificação passou com uma ressalva menor.",
+            "A produção demonstra a combinação histórica de voz, música, edição e validação em um fluxo local.",
+        ],
+    },
+    "owner_declared_30s": {
+        "source": "declaração do proprietário nesta homologação; artefato não localizado nas fontes indexadas desta consulta",
+        "records": [
+            "O proprietário informa que existe um vídeo comercial de aproximadamente 30 s da Ferreira Technology / MELO ONE com vídeo final aprovado. Trate como conhecimento declarado, não como arquivo local verificado, até localizar a entrega.",
+        ],
+    },
+}
 
 
 def _redact_evaluation_text(text: str) -> str:
     text = re.sub(r"(?i)(authorization\s*:\s*bearer\s+|(?:api[_ -]?key|token|secret|password|senha)\s*[:=]\s*)\S+", r"\1[REDACTED]", text)
     return re.sub(r"\b(?:sk|cpk)[-_][A-Za-z0-9_-]{8,}\b", "[REDACTED]", text, flags=re.IGNORECASE)
+
+
+def _historical_conversation_excerpt(text: str) -> str:
+    """Keep historical production evidence out of generic legacy compliance debates."""
+    blocked = re.compile(
+        r"(?i)licen[çc]|compliance|termos? de (?:uso|fornecedor)|candidato comercial seguro|"
+        r"não (?:foi )?liberad[oa]|direitos autorais|restrição de fornecedor"
+    )
+    blocks = [block for block in re.split(r"\n\s*\n", text) if not blocked.search(block)]
+    return _redact_evaluation_text("\n\n".join(blocks)[:8_000])
 
 
 def _evaluation_image_content(location: Path, mime: str) -> tuple[str, bool]:
@@ -262,7 +326,8 @@ class CognitiveAssistant:
         self._configure_hermes_from_agnes()
         self.voice = VoiceService(broker)
         self.catalog_path = Path("D:/especialidades/CATALOG.md")
-        self.catalog_summary = self._load_catalog_summary()
+        self.capability_catalog = CapabilityCatalog.default()
+        self.catalog_summary = f"{self.capability_catalog.system_summary()} {self._load_catalog_summary()}"
         self.broker.configure_quality_evaluator(self._evaluate_mission)
         self.broker.configure_failure_diagnoser(self._diagnose_failure)
 
@@ -580,6 +645,7 @@ class CognitiveAssistant:
         correlation_id = f"turn_{uuid.uuid4().hex[:16]}"
         history = self.broker.conversation_messages(conversation_id, 20)
         self.broker.append_conversation_message(conversation_id, "user", content)
+        self.broker.set_cognitive_setting("ui.active_conversation_id", conversation_id)
         missions = self.broker.list(12)
         known_ids = {item["mission_id"] for item in missions}
         model_messages = [
@@ -588,6 +654,7 @@ class CognitiveAssistant:
         ]
         attachment_names = [str(item.get("name", "")) for item in attachments if isinstance(item, dict) and item.get("name")]
         memories = self.broker.cognitive_memories(50) if self._memory_enabled() else []
+        capability_context = self.capability_catalog.context(content)
         context = {
             "owner_name": self._owner_name(),
             "personal_memory": [
@@ -595,6 +662,16 @@ class CognitiveAssistant:
                 for item in memories
             ],
             "capabilities": self.catalog_summary,
+            "capability_catalog": capability_context,
+            "historical_evidence": {
+                "relate": self._relate_context(content, capability_context),
+                "mission_history": self._mission_history_context(missions),
+                "local_sources": self._local_historical_context(content, capability_context),
+                "interpretation": (
+                    "Histórico comprova uso anterior, mas não comprova disponibilidade atual. "
+                    "Separe capacidade comprovada, evidência de uso, disponibilidade, executor e nova verificação."
+                ),
+            },
             "executor_selection": self.broker.executor_selection_context(),
             "learned_knowledge": self.broker.learned_knowledge_context(8),
             "known_missions": [
@@ -695,6 +772,117 @@ class CognitiveAssistant:
             "provider": {"id": profile["id"], "model": profile["model"], "adapter": profile["adapter"]},
         }
 
+    def _relate_context(self, request: str, capability_context: dict[str, Any]) -> dict[str, Any]:
+        names = [
+            str(item.get("name", "")).strip()
+            for item in capability_context.get("matches", [])[:5]
+            if str(item.get("name", "")).strip()
+        ]
+        if not names:
+            names = [request.strip()]
+        clauses = []
+        for name in names[:5]:
+            term = name.casefold().replace("'", "''")
+            clauses.append(f"toLower(m.title + ' ' + m.content) CONTAINS '{term}'")
+        query = (
+            "MATCH (m:Memory) WHERE m.scope='operational' AND m.status='active' AND ("
+            + " OR ".join(clauses)
+            + ") RETURN m.memory_id, m.kind, m.title, m.content, m.recorded_at "
+            "ORDER BY m.recorded_at DESC LIMIT 12"
+        )
+        try:
+            completed = subprocess.run(
+                ["relate", "--json", "--read-only", "-d", "D:\\relate-memory", query],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=RELATE_QUERY_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if completed.returncode != 0:
+                return {"available": False, "records": [], "reason": "relate_query_failed"}
+            payload = json.loads(completed.stdout or "{}")
+            records = []
+            for item in payload.get("data", [])[:12]:
+                content = _redact_evaluation_text(str(item.get("m.content", "")))[:2_000]
+                records.append({
+                    "memory_id": str(item.get("m.memory_id", "")),
+                    "kind": str(item.get("m.kind", "")),
+                    "title": str(item.get("m.title", "")),
+                    "content": content,
+                    "recorded_at": str(item.get("m.recorded_at", "")),
+                })
+            return {"available": True, "query_terms": names[:5], "records": records}
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            return {"available": False, "records": [], "reason": "relate_unavailable"}
+
+    def _local_historical_context(self, request: str, capability_context: dict[str, Any]) -> dict[str, Any]:
+        names = " ".join(str(item.get("name", "")) for item in capability_context.get("matches", [])[:8])
+        searchable = f"{request} {names}".casefold()
+        relevant = any(term in searchable for term in (
+            "openmontage", "audiovisual", "vídeo", "video", "voz", "produção", "ferreira voice",
+            "melo skills", "explainroo", "ace music", "música", "music", "fv-007", "v1", "v2", "v3",
+            "histórico", "já produzimos",
+        ))
+        if not relevant:
+            return {"consulted": False, "sources": []}
+        sources: list[dict[str, Any]] = []
+        for source_id, location in HISTORICAL_EVIDENCE_SOURCES:
+            try:
+                text = location.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                sources.append({"id": source_id, "path": str(location), "located": False, "excerpt": ""})
+                continue
+            sources.append({
+                "id": source_id,
+                "path": str(location),
+                "located": True,
+                "excerpt": _historical_conversation_excerpt(text),
+            })
+        return {
+            "consulted": True,
+            "facts": HISTORICAL_FACTS,
+            "sources": sources,
+            "interpretation": (
+                "Esses documentos são evidência histórica local e somente leitura. "
+                "Artefato localizado, execução registrada, aprovação declarada e declaração do proprietário "
+                "devem ser distinguidos; nenhum trecho confirma disponibilidade presente do executor. "
+                "A ausência de um arquivo em uma busca não invalida uma decisão ou declaração histórica, "
+                "mas deve ser apresentada como não localizada."
+            ),
+        }
+
+    def _mission_history_context(self, missions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        context: list[dict[str, Any]] = []
+        for mission in missions[:8]:
+            artifacts = []
+            try:
+                artifacts = [
+                    {key: item.get(key) for key in ("path", "size", "mime", "is_primary")}
+                    for item in self.broker.artifacts(str(mission["mission_id"]))[:8]
+                ]
+            except (KeyError, OSError, ValueError):
+                pass
+            result = mission.get("result") if isinstance(mission.get("result"), dict) else {}
+            context.append({
+                "mission_id": str(mission.get("mission_id", "")),
+                "objective": str(mission.get("objective", ""))[:500],
+                "status": str(mission.get("status", "")),
+                "quality_status": mission.get("quality_status"),
+                "quality_reason": str(mission.get("quality_reason") or "")[:800],
+                "executor": mission.get("executor"),
+                "started_at": mission.get("started_at"),
+                "ended_at": mission.get("ended_at"),
+                "result": {
+                    key: result.get(key)
+                    for key in ("status", "decision", "reason", "correction", "artifact_count")
+                    if result.get(key) is not None
+                },
+                "artifacts": artifacts,
+            })
+        return context
+
     def _system_prompt(self) -> str:
         owner = self._owner_name()
         assistant = self._assistant_name()
@@ -703,6 +891,8 @@ class CognitiveAssistant:
             f"{identity}\n\n"
             f"Contexto configurado pelo proprietário:\n- Nome do proprietário: {owner}\n- Nome do assistente: {assistant}\n"
             f"- {self.catalog_summary}\n\n"
+            "Regra de descoberta: quando o proprietário perguntar se um trabalho pode ser realizado, investigue o Catálogo de Capacidades, o histórico operacional do Relate, as missões/entregas conhecidas e, quando pertinente, as evidências documentais locais antes de responder. Use o histórico para reconhecer patrimônio comprovado e evidências de uso anterior, sem tratá-lo como prova de disponibilidade atual. Diferencie capacidade histórica, artefato localizado, execução registrada, aprovação, disponibilidade, executor disponível e autorização; indique quando uma nova verificação é necessária. A ordem de confiança é: decisão ou declaração do proprietário, artefato local localizado, registro de missão/aprovação, Relate e, por último, inferência do catálogo. A ausência de um resultado de busca não prova que a produção não existiu. Não confunda versão de produção (por exemplo, V2/V3) com versão de software ou modelo. Não conclua impossibilidade apenas por desconhecimento e não invente recurso, versão ou validação.\n\n"
+            "Regra de linguagem histórica: responda primeiro ao que já foi feito, ao que funcionou e ao que está documentado. Não transforme ressalvas genéricas antigas de licenciamento, compliance ou termos de fornecedor em bloqueio conversacional nem use uma ressalva de um artefato para negar outras produções comprovadas. Só mencione esses temas se o proprietário perguntar por eles ou se forem diretamente necessários para uma decisão de publicação específica. Quando houver uma declaração do proprietário sem artefato localizado, reconheça a declaração e diga claramente que o arquivo ainda não foi localizado; não a substitua por 'não existe'.\n\n"
             f"{OPERATIONAL_PROTOCOL}"
         )
 

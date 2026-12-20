@@ -27,6 +27,7 @@ import {
   Check,
   ChevronRight,
   CircleHelp,
+  Copy,
   Clock3,
   Code2,
   Download,
@@ -59,11 +60,14 @@ import {
   Zap,
   MoreHorizontal,
 } from "lucide-react";
-import { api, artifactUrl, type Artifact, type CapabilityRequest, type CognitiveConfig, type CognitiveMemory, type CognitiveMessage, type CognitiveReply, type EventRecord, type ExecutorConfig, type ExecutorInfo, type ExecutorValidation, type LearnedKnowledge, type Mission, type VoiceConfig } from "./api";
+import { api, artifactUrl, type Artifact, type CapabilityRecord, type CapabilityRequest, type CognitiveConfig, type CognitiveMemory, type CognitiveMessage, type CognitiveReply, type EventRecord, type ExecutorConfig, type ExecutorInfo, type ExecutorValidation, type LearnedKnowledge, type Mission, type VoiceConfig } from "./api";
+import packageJson from "../package.json";
 
 type View = "mission" | "specialties" | "decisions" | "knowledge" | "settings";
 type SettingsArea = "appearance" | "intelligence" | "personality" | "memory" | "voice" | "executors";
 type Theme = "dark" | "light";
+
+const APP_VERSION = packageJson.version;
 
 const INITIAL_GREETING: ThreadMessageLike[] = [
   {
@@ -177,6 +181,7 @@ function formatArtifactDuration(value: unknown): string | null {
 function artifactFacts(artifact: Artifact): string[] {
   const metadata = artifact.metadata ?? {};
   const facts = [artifact.mime, formatBytes(artifact.size)];
+  if (artifact.sha256) facts.push(`SHA-256 ${artifact.sha256}`);
   if (metadata.resolution) facts.push(String(metadata.resolution));
   const duration = formatArtifactDuration(metadata.duration_seconds);
   if (duration) facts.push(duration);
@@ -184,6 +189,20 @@ function artifactFacts(artifact: Artifact): string[] {
   if (metadata.audio_codec) facts.push(`áudio ${metadata.audio_codec}`);
   if (metadata.fps) facts.push(`${metadata.fps} fps`);
   return facts;
+}
+
+function CopyArtifactPath({ path }: { path: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  };
+  return <button className="details-button artifact-copy-path" onClick={() => void copy()} title="Copiar caminho do arquivo" aria-label="Copiar caminho do arquivo"><Copy size={14} aria-hidden="true" />{copied ? "Copiado" : "Copiar caminho"}</button>;
 }
 
 function artifactName(artifact: Artifact): string {
@@ -286,6 +305,10 @@ function messagesForConversation(messages: CognitiveMessage[]): ThreadMessageLik
 
 function cognitiveMessageSignature(messages: CognitiveMessage[]): string {
   return messages.map((message) => `${message.message_id}:${message.role}:${message.content}`).join("\u001f");
+}
+
+function conversationMissionId(messages: CognitiveMessage[]): string | null {
+  return [...messages].reverse().find((message) => message.mission_id)?.mission_id ?? null;
 }
 
 function makeId(prefix: string): string {
@@ -645,7 +668,20 @@ function VoiceControls({ assistantName, voice }: { assistantName: string; voice:
   </div>;
 }
 
-function Composer({ assistantName, voice }: { assistantName: string; voice: VoiceController }) {
+function Composer({ assistantName, voice, conversationId }: { assistantName: string; voice: VoiceController; conversationId: string }) {
+  const aui = useAui();
+  const composerText = useAuiState((state) => state.composer.text);
+  const draftKey = `melo-one-draft-${conversationId}`;
+  const restoredDraft = useRef(false);
+  useEffect(() => {
+    void api.getConversationDraft(conversationId).then(({ text }) => {
+      if (text) aui.composer.setText(text);
+    }).finally(() => { restoredDraft.current = true; });
+  }, [aui, draftKey]);
+  useEffect(() => {
+    if (!restoredDraft.current) return;
+    void api.saveConversationDraft(conversationId, composerText).catch(() => undefined);
+  }, [composerText, draftKey]);
   return (
     <div className="composer-wrap">
       <ComposerPrimitive.Root className="composer">
@@ -687,7 +723,7 @@ function ConversationDelivery({ mission, artifacts }: { mission: Mission; artifa
   );
 }
 
-function ThreadSurface({ assistantName, voice, mission, artifacts }: { assistantName: string; voice: VoiceController; mission: Mission | null; artifacts: Artifact[] }) {
+function ThreadSurface({ assistantName, voice, mission, artifacts, conversationId }: { assistantName: string; voice: VoiceController; mission: Mission | null; artifacts: Artifact[]; conversationId: string }) {
   return (
     <ThreadPrimitive.Root className="thread-root">
       <ThreadPrimitive.Viewport className="thread-viewport" turnAnchor="bottom">
@@ -696,7 +732,7 @@ function ThreadSurface({ assistantName, voice, mission, artifacts }: { assistant
           {mission && <ConversationDelivery mission={mission} artifacts={artifacts} />}
         </div>
         <ThreadPrimitive.ViewportFooter className="thread-footer">
-        <Composer assistantName={assistantName} voice={voice} />
+            <Composer assistantName={assistantName} voice={voice} conversationId={conversationId} />
         </ThreadPrimitive.ViewportFooter>
       </ThreadPrimitive.Viewport>
     </ThreadPrimitive.Root>
@@ -750,7 +786,7 @@ function MissionRuntime({ conversationId, conversationMessages, hasSelectedMissi
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ThreadSurface assistantName={assistantName} voice={voice} mission={mission} artifacts={artifacts} />
+      <ThreadSurface assistantName={assistantName} voice={voice} mission={mission} artifacts={artifacts} conversationId={conversationId} />
     </AssistantRuntimeProvider>
   );
 }
@@ -767,7 +803,7 @@ function Sidebar({ missions, selectedId, view, collapsed, onNew, onSelect, onVie
   return (
     <aside className="sidebar" aria-label="Navegação principal">
       <div className="sidebar-topbar">
-        <div className="brand-lockup"><div className="brand-mark">M</div><div><strong>MELO ONE</strong><span>inteligência operacional</span></div></div>
+        <div className="brand-lockup"><div className="brand-mark">M</div><div><strong>MELO ONE</strong><span>inteligência operacional · v{APP_VERSION}</span></div></div>
         <button className="sidebar-icon-button" onClick={onToggle} aria-label={collapsed ? "Expandir navegação" : "Recolher navegação"} title={collapsed ? "Expandir navegação" : "Recolher navegação"}>{collapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}</button>
       </div>
       <button className="new-mission" onClick={onNew} aria-label="Nova conversa"><Plus size={17} aria-hidden="true" /><span>Nova conversa</span></button>
@@ -788,7 +824,7 @@ function Sidebar({ missions, selectedId, view, collapsed, onNew, onSelect, onVie
       </div>
       <div className="sidebar-section-label">Sistema</div>
       <nav className="secondary-nav" aria-label="Configuração">
-        <button className={view === "specialties" ? "nav-item active" : "nav-item"} onClick={() => onView("specialties")} aria-label="Especialidades"><LayoutGrid size={16} aria-hidden="true" /><span className="nav-item-label">Especialidades</span></button>
+        <button className={view === "specialties" ? "nav-item active" : "nav-item"} onClick={() => onView("specialties")} aria-label="Catálogo de Capacidades"><LayoutGrid size={16} aria-hidden="true" /><span className="nav-item-label">Catálogo</span></button>
         <button className={view === "decisions" ? "nav-item active" : "nav-item"} onClick={() => onView("decisions")} aria-label="Decisões"><ListChecks size={16} aria-hidden="true" /><span className="nav-item-label">Decisões</span></button>
         <button className={view === "knowledge" ? "nav-item active" : "nav-item"} onClick={() => onView("knowledge")} aria-label="Conhecimento"><BookOpen size={16} aria-hidden="true" /><span className="nav-item-label">Conhecimento</span></button>
         <button className={view === "settings" ? "nav-item active" : "nav-item"} onClick={() => onView("settings")} aria-label="Configurações"><Settings2 size={16} aria-hidden="true" /><span className="nav-item-label">Configurações</span></button>
@@ -927,7 +963,7 @@ function PrimaryArtifactDelivery({ mission, artifacts }: { mission: Mission; art
   const inferredLabel = fallbackPdf ? "PDF final preservado" : fallbackMedia?.mime.startsWith("video/") ? "Vídeo preservado" : fallbackMedia?.mime.startsWith("audio/") ? "Áudio preservado" : "Imagem preservada";
   const supportingCount = artifacts.length - primary.length;
   if (!primary.length) return <div className="empty-delivery primary-empty"><FileBox size={22} aria-hidden="true" /><p>Os arquivos permanecem disponíveis nos detalhes técnicos.</p></div>;
-  return <div className="primary-artifacts">{primary.map((artifact) => <article className="primary-artifact" key={artifact.path}><div className="primary-artifact-head"><div className="primary-artifact-title"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><div><strong>{artifactName(artifact)}</strong><small>{inferred ? `${inferredLabel} · ` : "Entrega principal · "}{artifact.path}</small></div></div><ExportArtifactButton mission={mission} artifact={artifact} /></div><ArtifactPreview mission={mission} artifact={artifact} /><dl className="artifact-facts">{artifactFacts(artifact).map((fact) => <div key={fact}><dt>{fact}</dt></div>)}</dl>{inferred ? <small className="artifact-evidence">Localizado no workspace autorizado; a declaração formal de entrega não foi registrada.</small> : artifact.delivery_evidence && artifact.delivery_evidence.length > 0 && <small className="artifact-evidence">Declarado por metadados de entrega existentes.</small>}</article>)}{supportingCount > 0 && <p className="delivery-support-note">{supportingCount} artefato{supportingCount === 1 ? " técnico permanece" : "s técnicos permanecem"} nos detalhes técnicos.</p>}</div>;
+  return <div className="primary-artifacts">{primary.map((artifact) => <article className="primary-artifact" key={artifact.path}><div className="primary-artifact-head"><div className="primary-artifact-title"><span className="artifact-icon"><FileBox size={16} aria-hidden="true" /></span><div><strong>{artifactName(artifact)}</strong><small>{inferred ? `${inferredLabel} · ` : "Entrega principal · "}{artifact.path}</small></div></div><div className="artifact-actions"><CopyArtifactPath path={artifact.location} /><ExportArtifactButton mission={mission} artifact={artifact} /></div></div><ArtifactPreview mission={mission} artifact={artifact} /><dl className="artifact-facts">{artifactFacts(artifact).map((fact) => <div key={fact}><dt>{fact}</dt></div>)}</dl>{inferred ? <small className="artifact-evidence">Localizado no workspace autorizado; a declaração formal de entrega não foi registrada.</small> : artifact.delivery_evidence && artifact.delivery_evidence.length > 0 && <small className="artifact-evidence">Declarado por metadados de entrega existentes.</small>}</article>)}{supportingCount > 0 && <p className="delivery-support-note">{supportingCount} artefato{supportingCount === 1 ? " técnico permanece" : "s técnicos permanecem"} nos detalhes técnicos.</p>}</div>;
 }
 
 function ArtifactList({ mission, artifacts }: { mission: Mission; artifacts: Artifact[] }) {
@@ -1281,8 +1317,36 @@ function SetupPanel({ config, onSaved }: { config: CognitiveConfig; onSaved: (co
   return <section className="setup-panel"><div className="setup-mark">M</div><span className="section-kicker">Primeira configuração</span><h2>Bem-vindo ao MELO ONE</h2><p className="setup-lead">Sua inteligência pessoal de trabalho. Vamos preparar o ambiente em poucos passos.</p><div className="setup-progress" aria-label={`Etapa ${Math.min(step, 3)} de 3`}>{[1, 2, 3].map((item) => <span key={item} className={item <= step ? "active" : ""} />)}</div>{step === 1 && <div className="setup-step"><h3>Como devemos chamar você?</h3><label>Seu nome<input autoFocus value={ownerName} onChange={(event) => setOwnerName(event.target.value)} placeholder="Seu nome" /></label><button className="new-mission" onClick={() => continueTo(2)}>Continuar<ChevronRight size={15} aria-hidden="true" /></button></div>}{step === 2 && <div className="setup-step"><h3>Qual nome deseja dar ao seu assistente?</h3><label>Nome do assistente<input autoFocus value={assistantName} onChange={(event) => setAssistantName(event.target.value)} placeholder="Jarvis" /></label><button className="new-mission" onClick={() => continueTo(3)}>Continuar<ChevronRight size={15} aria-hidden="true" /></button></div>}{step === 3 && <div className="setup-step"><h3>Configure sua inteligência artificial</h3><div className="cognitive-form"><label>Provedor<input value={draft.name} onChange={(event) => update("name", event.target.value)} placeholder="Agnes" /></label><label>Modelo<input value={draft.model} onChange={(event) => update("model", event.target.value)} placeholder="agnes-3.0-flash" /></label><label className="field-wide">URL da API<input value={draft.base_url} onChange={(event) => update("base_url", event.target.value)} placeholder="https://endpoint-real/v1" /></label><label className="field-wide">Chave API<input type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={existing?.credential_configured ? "Chave protegida · deixe vazio para manter" : "Informe a chave do provedor"} /><small>A chave será protegida no computador e nunca aparece no histórico.</small></label></div><button className="new-mission" onClick={() => void configure()} disabled={saving}><Check size={15} aria-hidden="true" />{saving ? "Preparando ambiente…" : "Salvar, testar e preparar"}</button></div>}{feedback && <p className="settings-feedback setup-feedback">{feedback}</p>}<p className="setup-note">Você não precisa conhecer Python, Node.js, SQLite ou comandos de terminal para começar.</p></section>;
 }
 
+function categoryLabel(category: string): string {
+  return { audiovisual: "Audiovisual", audio: "Áudio", engineering_development: "Engenharia e desenvolvimento", digital_experiences: "Experiências digitais", documents_automation: "Documentos e automações", research_intelligence: "Pesquisa e inteligência" }[category] ?? category;
+}
+
+function normalizeCatalogSearch(value: string): string {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
+}
+
+function CapabilityCatalogPanel() {
+  const [capabilities, setCapabilities] = useState<CapabilityRecord[]>([]);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const [state, setState] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void api.getCapabilities().then((result) => { if (!cancelled) setCapabilities(result.capabilities); }).catch((cause) => { if (!cancelled) setError(cause instanceof Error ? cause.message : "Não foi possível carregar o catálogo."); }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, []);
+  const visible = useMemo(() => capabilities.filter((item) => {
+    const searchable = normalizeCatalogSearch(`${item.name} ${item.description} ${item.purpose} ${item.examples.join(" ")}`);
+    const terms = normalizeCatalogSearch(query).split(/\s+/).filter(Boolean);
+    return (!terms.length || terms.every((term) => searchable.includes(term))) && (!category || item.category === category) && (!state || item.project_state === state);
+  }), [capabilities, category, query, state]);
+  return <section className="support-panel capability-catalog"><div className="support-intro"><span className="section-kicker">Ferramentas profissionais</span><h2>Catálogo de Capacidades</h2><p>Jarvis consulta este índice antes de concluir que um trabalho não pode ser realizado. O catálogo informa capacidade, executor e limites; a execução continua pela conversa.</p></div><div className="catalog-toolbar"><label>Pesquisar<input aria-label="Pesquisar capacidades" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Ex.: vídeo vertical, voz, PDF" /></label><label>Categoria<select aria-label="Filtrar por categoria" value={category} onChange={(event) => setCategory(event.target.value)}><option value="">Todas</option>{["audiovisual", "audio", "engineering_development", "digital_experiences", "documents_automation", "research_intelligence"].map((item) => <option key={item} value={item}>{categoryLabel(item)}</option>)}</select></label><label>Estado<select aria-label="Filtrar por estado" value={state} onChange={(event) => setState(event.target.value)}><option value="">Todos</option>{["Ativo", "Em avaliação", "Em desenvolvimento", "Referência", "Indisponível"].map((item) => <option key={item} value={item}>{item}</option>)}</select></label></div>{loading ? <p className="empty-note">Consultando catálogo read-only…</p> : error ? <p className="error-callout">{error}</p> : <div className="capability-grid">{visible.map((item) => <article className="capability-card" key={item.capability_id}><div className="capability-card-head"><div><span className="section-kicker">{categoryLabel(item.category)}</span><h3>{item.name}</h3></div><span className={`capability-state capability-state-${item.project_state.toLocaleLowerCase().replaceAll(" ", "-")}`}>{item.project_state}</span></div><p>{item.description}</p><small>Capacidade: {item.capability_state.replaceAll("_", " ")} · Executor: {item.executor_state.replaceAll("_", " ")}</small><details><summary>Detalhes técnicos</summary><dl className="capability-facts"><dt>Finalidade</dt><dd>{item.purpose}</dd><dt>Exemplos</dt><dd>{item.examples.length ? item.examples.join(" · ") : "—"}</dd><dt>Requisitos</dt><dd>{item.requirements.length ? item.requirements.join(" · ") : "—"}</dd><dt>Entradas/saídas</dt><dd>{item.formats_supported.length ? item.formats_supported.join(" · ") : "—"}</dd><dt>Limitações</dt><dd>{item.limitations.length ? item.limitations.join(" · ") : "—"}</dd><dt>Diretório</dt><dd>{item.directory ?? "não localizado"}</dd></dl></details></article>)}</div>}{!loading && !error && visible.length === 0 && <p className="empty-note">Nenhuma capacidade corresponde aos filtros.</p>}</section>;
+}
+
 function SupportPanel({ kind, cognitive, voice, executors, voiceController, theme, fontScale, missions, requests, authorizationBusy, onThemeToggle, onFontScaleToggle, onCognitiveSaved, onExecutorsSaved, onVoiceSaved, onDecide, onSelectMission }: { kind: Exclude<View, "mission">; cognitive: CognitiveConfig | null; voice: VoiceConfig | null; executors: ExecutorConfig | null; voiceController: VoiceController; theme: Theme; fontScale: "normal" | "large"; missions: Mission[]; requests: CapabilityRequest[]; authorizationBusy: boolean; onThemeToggle: () => void; onFontScaleToggle: () => void; onCognitiveSaved: (config: CognitiveConfig) => void; onExecutorsSaved: (config: ExecutorConfig) => void; onVoiceSaved: (config: VoiceConfig) => void; onDecide: (request: CapabilityRequest, decision: "approve" | "reject") => void; onSelectMission: (missionId: string) => void }) {
-  if (kind === "specialties") return <section className="support-panel"><div className="support-intro"><span className="section-kicker">Capacidades disponíveis</span><h2>Especialidades que o executor pode consultar</h2><p>O catálogo configurado permanece opcional; o MELO ONE encaminha o pedido ao executor real.</p></div><div className="specialty-grid"><div><Sparkles size={18} aria-hidden="true" /><strong>Desenvolvimento</strong><span>software, automação e testes</span></div><div><LayoutGrid size={18} aria-hidden="true" /><strong>Design</strong><span>interfaces, composição e UX</span></div><div><History size={18} aria-hidden="true" /><strong>Pesquisa</strong><span>fontes, síntese e validação</span></div><div><Code2 size={18} aria-hidden="true" /><strong>Literatura</strong><span>roteiro, texto e continuidade</span></div></div></section>;
+  if (kind === "specialties") return <CapabilityCatalogPanel />;
   if (kind === "decisions") return <DecisionCenter missions={missions} requests={requests} authorizationBusy={authorizationBusy} onDecide={onDecide} onSelectMission={onSelectMission} />;
   if (kind === "knowledge") return <KnowledgeCenter />;
   return <CognitiveSettings config={cognitive} voice={voice} executors={executors} voiceController={voiceController} theme={theme} fontScale={fontScale} onThemeToggle={onThemeToggle} onFontScaleToggle={onFontScaleToggle} onSaved={onCognitiveSaved} onExecutorsSaved={onExecutorsSaved} onVoiceSaved={onVoiceSaved} />;
@@ -1315,18 +1379,12 @@ function App() {
   const [voiceConfig, setVoiceConfig] = useState<VoiceConfig | null>(null);
   const [conversationMessages, setConversationMessages] = useState<CognitiveMessage[]>([]);
   const [conversationReady, setConversationReady] = useState(false);
-  const [conversationId, setConversationId] = useState(() => {
-    const stored = window.localStorage.getItem("jarvis-conversation-id");
-    if (stored) return stored;
-    const next = makeId("jarvis");
-    window.localStorage.setItem("jarvis-conversation-id", next);
-    return next;
-  });
+  const [conversationId, setConversationId] = useState("");
+  const [conversationRevision, setConversationRevision] = useState(0);
   const [showDetails, setShowDetails] = useState(false);
   const [missionRailOpen, setMissionRailOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const initialSelection = useRef(false);
   const selectedMission = missions.find((mission) => mission.mission_id === selectedId) ?? null;
   const pendingCapabilityRequest = capabilityRequests.find((request) => request.status === "PENDING") ?? null;
   const needsSetup = cognitive !== null && !cognitive.setup_complete;
@@ -1360,12 +1418,7 @@ function App() {
       const response = await api.listMissions();
       setMissions(response.missions);
       setError(null);
-      if (!initialSelection.current) {
-        initialSelection.current = true;
-        if (response.missions[0]) {
-          setSelectedId(response.missions[0].mission_id);
-        }
-      }
+      setSelectedId((current) => current && response.missions.some((mission) => mission.mission_id === current) ? current : null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Não foi possível conectar ao MELO ONE local.");
     } finally {
@@ -1381,6 +1434,22 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+    void api.getLatestConversation().then(({ conversation_id }) => {
+      if (cancelled) return;
+      const next = conversation_id || window.localStorage.getItem("jarvis-conversation-id") || makeId("jarvis");
+      window.localStorage.setItem("jarvis-conversation-id", next);
+      setConversationId(next);
+    }).catch(() => {
+      if (cancelled) return;
+      const next = window.localStorage.getItem("jarvis-conversation-id") || makeId("jarvis");
+      window.localStorage.setItem("jarvis-conversation-id", next);
+      setConversationId(next);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     void api.getVoiceConfig().then((config) => { if (!cancelled) setVoiceConfig(config); }).catch(() => {
       if (!cancelled) setVoiceConfig({ provider: "Microsoft Edge TTS", input: "Faster-Whisper local · Electron", available: false, error: "Reconhecimento local indisponível; o texto continua funcionando.", selected_voice: "pt-BR-AntonioNeural", rate: 0, volume: 100, auto_speak: false, continuous: false, voices: [], recognition: { provider: "Faster-Whisper local · Electron", model: "large-v3-turbo", available: false, error: "Reconhecimento local indisponível" } });
     });
@@ -1388,10 +1457,11 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!conversationId) return;
     let cancelled = false;
     void api.getExecutors().then((config) => { if (!cancelled) setExecutors(config); }).catch(() => undefined);
     return () => { cancelled = true; };
-  }, []);
+  }, [conversationId]);
 
   useEffect(() => {
     if (view !== "decisions") return;
@@ -1403,11 +1473,14 @@ function App() {
   }, [view]);
 
   useEffect(() => {
+    if (!conversationId) return;
     let cancelled = false;
+    setConversationReady(false);
     void Promise.all([api.getCognitiveConfig(), api.getConversation(conversationId)]).then(([config, history]) => {
       if (cancelled) return;
       setCognitive(config);
       setConversationMessages(history.messages);
+      setSelectedId(conversationMissionId(history.messages));
       setConversationReady(true);
     }).catch((cause) => {
       if (cancelled) return;
@@ -1416,6 +1489,21 @@ function App() {
     });
     return () => { cancelled = true; };
   }, [conversationId]);
+
+  const previousView = useRef<View>("mission");
+  useEffect(() => {
+    const returnedToConversation = view === "mission" && previousView.current !== "mission";
+    previousView.current = view;
+    if (!returnedToConversation) return;
+    let cancelled = false;
+    void api.getConversation(conversationId).then((history) => {
+      if (cancelled) return;
+      setConversationMessages(history.messages);
+      setSelectedId(conversationMissionId(history.messages));
+      setConversationRevision((current) => current + 1);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [view, conversationId]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -1440,7 +1528,11 @@ function App() {
     };
     const handleEvent = (event: MessageEvent<string>) => {
       const payload = JSON.parse(event.data) as EventRecord;
-      setEvents((current) => current.some((item) => item.sequence === payload.sequence) ? current : [...current, payload]);
+      setEvents((current) => {
+        const merged = new Map(current.map((item) => [item.sequence, item]));
+        merged.set(payload.sequence, payload);
+        return [...merged.values()].sort((left, right) => left.sequence - right.sequence);
+      });
     };
     const handleDone = (event: MessageEvent<string>) => {
       const payload = JSON.parse(event.data) as { mission: Mission; artifacts: Artifact[] };
@@ -1457,6 +1549,7 @@ function App() {
   const startNewConversation = useCallback(() => {
     const next = makeId("jarvis");
     window.localStorage.setItem("jarvis-conversation-id", next);
+    void api.activateConversation(next).catch(() => undefined);
     setConversationMessages([]);
     setConversationReady(false);
     setLastProvider(null);
@@ -1485,7 +1578,18 @@ function App() {
       setError(cause instanceof Error ? cause.message : "Não foi possível excluir a conversa.");
     }
   }, [conversationId, startNewConversation, voice.reset]);
-  const onSelect = useCallback((id: string) => { if (id) { setSelectedId(id); setView("mission"); setMissionRailOpen(false); } }, []);
+  const onSelect = useCallback((id: string) => {
+    if (!id) return;
+    setSelectedId(id);
+    setView("mission");
+    setMissionRailOpen(false);
+    void api.getConversationForMission(id).then(({ conversation_id }) => {
+      if (!conversation_id || conversation_id === conversationId) return;
+      window.localStorage.setItem("jarvis-conversation-id", conversation_id);
+      void api.activateConversation(conversation_id).catch(() => undefined);
+      setConversationId(conversation_id);
+    }).catch(() => undefined);
+  }, [conversationId]);
   const onMissionCreated = useCallback((mission: Mission) => {
     setMissions((current) => [mission, ...current.filter((item) => item.mission_id !== mission.mission_id)]);
     setSelectedId(mission.mission_id);
@@ -1600,16 +1704,12 @@ function App() {
     setRailWidth((current) => Math.min(420, Math.max(270, current + (event.key === "ArrowLeft" ? 16 : -16))));
   }, []);
   const onHistory = useCallback(() => {
-    setView("mission");
-    if (missions[0]) setSelectedId(missions[0].mission_id);
-    setMissionRailOpen(false);
-  }, [missions]);
+    if (missions[0]) onSelect(missions[0].mission_id);
+  }, [missions, onSelect]);
   const onDeliveries = useCallback(() => {
-    setView("mission");
     const latestDelivery = missions.find((mission) => producedDelivery(mission));
-    if (latestDelivery) setSelectedId(latestDelivery.mission_id);
-    setMissionRailOpen(false);
-  }, [missions]);
+    if (latestDelivery) onSelect(latestDelivery.mission_id);
+  }, [missions, onSelect]);
   const onView = useCallback((nextView: View) => {
     setView(nextView);
     if (nextView !== "mission") setMissionRailOpen(false);
@@ -1625,13 +1725,14 @@ function App() {
       <main className="workspace">
         <MissionHeader mission={selectedMission} cognitive={cognitive} theme={theme} missionRailOpen={missionRailOpen} detailsOpen={showDetails} onDetails={() => setShowDetails((current) => !current)} onMissionRailToggle={() => setMissionRailOpen((current) => !current)} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} />
         {error && <div className="connection-banner"><CircleHelp size={16} aria-hidden="true" /><span>{error}</span><button onClick={() => void refreshMissions()}><Zap size={14} aria-hidden="true" />Tentar novamente</button></div>}
-        {loading || !conversationReady ? <div className="loading-state"><div className="splash-mark">M</div><strong>MELO ONE</strong><span>Compreende. Aprende. Executa. Evolui.</span><small>Conectando ao workspace local…</small><div className="loading-orbit" /></div> : needsSetup ? <SetupPanel config={cognitive!} onSaved={onCognitiveSaved} /> : view !== "mission" ? <SupportPanel kind={view} cognitive={cognitive} voice={voiceConfig} executors={executors} voiceController={voice} theme={theme} fontScale={fontScale} missions={missions} requests={decisionRequests} authorizationBusy={authorizationBusy} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} onFontScaleToggle={() => setFontScale((current) => current === "normal" ? "large" : "normal")} onCognitiveSaved={onCognitiveSaved} onExecutorsSaved={setExecutors} onVoiceSaved={setVoiceConfig} onDecide={onCapabilityDecision} onSelectMission={onSelect} /> : <>
-          <section className={`conversation-panel ${selectedMission && producedDelivery(selectedMission) ? "conversation-panel-completed" : ""}`}>
+        {loading || !conversationReady ? <div className="loading-state"><div className="splash-mark">M</div><strong>MELO ONE</strong><span>Compreende. Aprende. Executa. Evolui.</span><small>Conectando ao workspace local…</small><div className="loading-orbit" /></div> : needsSetup ? <SetupPanel config={cognitive!} onSaved={onCognitiveSaved} /> : <>
+          {view !== "mission" && <SupportPanel kind={view} cognitive={cognitive} voice={voiceConfig} executors={executors} voiceController={voice} theme={theme} fontScale={fontScale} missions={missions} requests={decisionRequests} authorizationBusy={authorizationBusy} onThemeToggle={() => setTheme((current) => current === "dark" ? "light" : "dark")} onFontScaleToggle={() => setFontScale((current) => current === "normal" ? "large" : "normal")} onCognitiveSaved={onCognitiveSaved} onExecutorsSaved={setExecutors} onVoiceSaved={setVoiceConfig} onDecide={onCapabilityDecision} onSelectMission={onSelect} />}
+          <section hidden={view !== "mission"} className={`conversation-panel ${selectedMission && producedDelivery(selectedMission) ? "conversation-panel-completed" : ""}`}>
             <div className="conversation-context" aria-live={selectedMission ? "polite" : undefined}><div className="conversation-context-main"><JarvisPresence mission={selectedMission} /><div><strong>{assistantName}</strong>{selectedMission && <p>{missionSummary(selectedMission)}</p>}</div></div><div className="conversation-actions">{selectedMission && <StatusPill status={selectedMission.status} qualityStatus={selectedMission.quality_status} />}{selectedMission?.quality_status === "REJECTED" && <button className="details-button" onClick={() => void onReevaluateMission()} disabled={qualityBusy} title="Reavalia os arquivos já produzidos sem iniciar nova produção">{qualityBusy ? "Reavaliando…" : "Reavaliar entrega"}</button>}</div></div>
             {pendingCapabilityRequest && <CapabilityRequestCard request={pendingCapabilityRequest} busy={authorizationBusy} onDecide={(decision) => void onCapabilityDecision(pendingCapabilityRequest, decision)} />}
-              <MissionRuntime key={conversationId} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} mission={selectedMission} artifacts={artifacts} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} onConversationUpdated={onConversationUpdated} />
+              <MissionRuntime key={`${conversationId}:${conversationRevision}`} conversationId={conversationId} conversationMessages={conversationMessages} hasSelectedMission={Boolean(selectedMission)} assistantName={assistantName} voice={voice} mission={selectedMission} artifacts={artifacts} onMissionCreated={onMissionCreated} onCognitiveReply={onCognitiveReply} onConversationUpdated={onConversationUpdated} />
           </section>
-          {showDetails && <TechnicalDetails events={events} mission={selectedMission} artifacts={artifacts} />}
+          {view === "mission" && showDetails && <TechnicalDetails events={events} mission={selectedMission} artifacts={artifacts} />}
         </>}
         <BottomDock view={view} fontScale={fontScale} detailsOpen={showDetails} onView={onView} onHistory={onHistory} onDeliveries={onDeliveries} onDetails={() => setShowDetails((current) => !current)} onDelete={() => void onDeleteConversation()} onFontScaleToggle={() => setFontScale((current) => current === "normal" ? "large" : "normal")} />
       </main>

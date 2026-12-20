@@ -1,4 +1,4 @@
-MELO ONE 0.1.1-alpha — avisos de componentes distribuídos
+MELO ONE 0.1.3-alpha.3 — avisos de componentes distribuídos
 
 Este inventário é uma fotografia dos componentes diretamente usados na build PRODUCT-004.
 As licenças completas e os avisos das dependências transitivas devem ser revisados antes de uma

@@ -1,8 +1,8 @@
-# MELO ONE 0.1.3-alpha — Parceiro Inteligente de Produção
+# MELO ONE 0.1.3-alpha.3 — Parceiro Inteligente de Produção
 
 MELO ONE é um parceiro inteligente de produção. Ele compreende a intenção do proprietário, conversa com Agnes, preserva memória e transforma necessidades em resultados concretos usando os executores que já existem no computador. Não é uma ferramenta de prompts, um chatbot convencional nem um monitor de processos: a conversa com Jarvis é o centro da experiência.
 
-Esta release consolida as melhorias validadas nas missões UI-002, UI-003, UI-004 e COGNICAO-001, sem substituir Agnes, duplicar memória, reconstruir o núcleo ou criar um novo orquestrador.
+Esta release consolida as melhorias validadas nas missões UI-002, UI-003, UI-004, COGNICAO-001 e EV-04, sem substituir Agnes, duplicar memória, reconstruir o núcleo ou criar um novo orquestrador.
 
 O ciclo operacional é:
 
@@ -44,7 +44,7 @@ Para desenvolvimento a partir do código-fonte:
 - Os CLIs desejados devem estar instalados e autenticados por seus mecanismos oficiais.
 
 Para o instalador Windows x64, o usuário final não precisa instalar Python ou Node.js. O backend
-Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.3-alpha.exe`;
+Python empacotado e a interface Electron são distribuídos pelo `MELO-ONE-Setup-0.1.3-alpha.3.exe`;
 a inteligência, credenciais e executores continuam sendo configurados no primeiro uso.
 
 - SQLite é usado para missões, memória conversacional, configurações e aprendizado aprovado.
@@ -78,16 +78,16 @@ npm install
 npm run dist
 ```
 
-O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.3-alpha.exe`, com atalho no Menu
+O resultado é `D:\nucleo-worktrees\UI-001\release\MELO-ONE-Setup-0.1.3-alpha.3.exe`, com atalho no Menu
 Iniciar e na área de trabalho, opção de diretório de instalação e desinstalador. O banco, as
 configurações, a memória, as missões e a chave protegida ficam no diretório de dados do usuário do
 Electron, fora da instalação; a desinstalação não apaga esses dados.
 
-PRODUCT-004 e HOTFIX-001 foram validados em instalação limpa: inicialização, onboarding até a configuração de
+PRODUCT-004, HOTFIX-001 e EV-04 foram validados em instalação limpa: inicialização, onboarding até a configuração de
 Agnes, health check, descoberta dos executores instalados, reinício com o banco preservado e
 desinstalação com dados do usuário preservados. A build validada foi x64, Electron 45.6.1,
 backend PyInstaller 6.20.0. Os instaladores 0.1.0 e 0.1.1 permanecem preservados; o hash do
-0.1.2 permanece preservado como instalador e backup de rollback; o hash do 0.1.3-alpha é informado junto do instalador gerado para esta release.
+0.1.2 permanece preservado como instalador e backup de rollback; o hash do 0.1.3-alpha.3 é informado junto do instalador gerado para esta release.
 
 O instalador não copia credenciais, histórico, projetos, tokens ou `data` do ambiente de
 desenvolvimento. OpenCode não é copiado: se já estiver instalado, o MELO ONE o descobre pelo
@@ -194,6 +194,18 @@ Aquisição controlada: o mecanismo mínimo foi integrado ao Mission Broker e à
 
 Ainda pendente: uma prova de aquisição real de recurso ausente. Não há recurso legítimo ausente que precise ser instalado nesta validação sem criar uma missão artificial; a primeira instalação real deverá surgir de uma necessidade profissional, com autorização específica do proprietário. O OpenCode não é empacotado nesta etapa.
 
+## EV-04 — Acompanhamento Operacional Integrado
+
+EV-04 adiciona acompanhamento persistente de missão pela conversa e pela interface Electron:
+
+- executor, missão, atividade, eventos, progresso e estado atual;
+- intervenção conversacional durante a execução;
+- anexos, artefatos, referências e SHA-256;
+- recuperação da conversa, rascunhos e entregas após reiniciar;
+- consulta de executores separada da camada cognitiva.
+
+A homologação controlada no Electron foi aprovada com condicionantes. A evidência detalhada está em [`RELATORIO_EV04.md`](RELATORIO_EV04.md). A missão operacional curta usada na validação ficou restrita ao workspace da missão; nenhum motor audiovisual ou projeto original foi executado.
+
 ## Verificação local
 
 ```powershell
@@ -206,4 +218,4 @@ npm run package:backend
 npm run dist
 ```
 
-Nesta cópia de preservação, dados de execução (`data/`, `runs/`), builds, instaladores e dependências locais são ignorados pelo Git. O instalador é anexado somente à pré-release privada. Não inclua chaves, tokens, arquivos de configuração privados ou conteúdo de `D:\Romel`/`D:\Romel-Arquivo` em documentação, commits ou artefatos compartilhados.
+Nesta cópia de preservação, dados de execução (`data/`, `runs/`), builds, instaladores e dependências locais são ignorados pelo Git. O instalador é distribuído como ativo da Release, não como arquivo rastreado no repositório. Não inclua chaves, tokens, arquivos de configuração privados ou conteúdo de `D:\Romel`/`D:\Romel-Arquivo` em documentação, commits ou artefatos compartilhados.

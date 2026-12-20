@@ -7,6 +7,7 @@ const readline = require("node:readline");
 const projectRoot = path.resolve(__dirname, "..", "..");
 app.setName("MELO ONE");
 app.setAppUserModelId("FerreiraTechnology.MeloOne");
+if (process.env.MELO_USER_DATA_DIR) app.setPath("userData", path.resolve(process.env.MELO_USER_DATA_DIR));
 let backend = null;
 let quitting = false;
 
@@ -142,7 +143,6 @@ async function createWindow() {
 }
 
 app.whenReady().then(() => {
-  if (process.env.MELO_USER_DATA_DIR) app.setPath("userData", path.resolve(process.env.MELO_USER_DATA_DIR));
   Menu.setApplicationMenu(null);
   configurePermissions();
   return createWindow();

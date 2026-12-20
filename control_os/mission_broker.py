@@ -842,11 +842,12 @@ class MissionBroker:
         self.hermes_api_key = api_key
         self._hermes_info_cache = None
 
-    def available_executors(self) -> list[dict[str, Any]]:
-        claude = self._claude_info()
-        cline = self._cline_info()
-        goose = self._goose_info()
-        hermes = self._hermes_info()
+    def available_executors(self, *, probe: bool = True) -> list[dict[str, Any]]:
+        # Fast callers must not block on native CLI probes; callers opt into probing explicitly.
+        claude = self._claude_info() if probe else (self._claude_info_cache or {"version": None, "authenticated": False, "auth_method": None})
+        cline = self._cline_info() if probe else (self._cline_info_cache or self._cached_cline_info())
+        goose = self._goose_info() if probe else (self._goose_info_cache or self._cached_goose_info())
+        hermes = self._hermes_info() if probe else (self._hermes_info_cache or self._cached_hermes_info())
         known = (
             {
                 "id": "codex",
@@ -859,7 +860,7 @@ class MissionBroker:
                 "provider": "Codex CLI",
                 "auth_method": "configuração nativa",
                 "command": self.codex_path,
-                "version": self._cached_command_version("codex", self.codex_path),
+                "version": self._cached_command_version("codex", self.codex_path) if probe else self._command_version_cache.get("codex"),
                 "enabled": self._executor_enabled("codex"),
                 "automatic_allowed": self._executor_automatic_allowed("codex"),
             },
@@ -874,7 +875,7 @@ class MissionBroker:
                 "provider": "configuração nativa",
                 "auth_method": "configuração nativa",
                 "command": self.opencode_path,
-                "version": self._cached_command_version("opencode", self.opencode_path),
+                "version": self._cached_command_version("opencode", self.opencode_path) if probe else self._command_version_cache.get("opencode"),
                 "enabled": self._executor_enabled("opencode"),
                 "automatic_allowed": self._executor_automatic_allowed("opencode"),
             },
@@ -901,7 +902,7 @@ class MissionBroker:
                 "model": self.cline_model or cline.get("model") or "agnes-3.0-flash",
                 "version": cline.get("version"),
                 "configured": bool(cline["configured"]),
-                "configuration": self._cline_configuration_label(),
+                "configuration": self._cline_configuration_label(cline),
                 "provider": self.cline_provider or cline.get("provider"),
                 "auth_method": cline.get("auth_method"),
                 "command": self.cline_path,
@@ -917,7 +918,7 @@ class MissionBroker:
                 "model": self.goose_model or goose.get("model"),
                 "version": goose.get("version"),
                 "configured": bool(goose["configured"]),
-                "configuration": self._goose_configuration_label(),
+                "configuration": self._goose_configuration_label(goose),
                 "provider": self.goose_provider or goose.get("provider"),
                 "auth_method": "configuração nativa",
                 "command": self.goose_path,
@@ -928,12 +929,12 @@ class MissionBroker:
             {
                 "id": "hermes",
                 "name": "Hermes",
-                "available": self._hermes_available(),
+                "available": self._hermes_available(hermes),
                 "description": "Executor nativo com ferramentas, Skills, memória e plugins do Hermes",
                 "model": hermes.get("model"),
                 "version": hermes.get("version"),
                 "configured": hermes.get("configured", False),
-                "configuration": self._hermes_configuration_label(),
+                "configuration": self._hermes_configuration_label(hermes),
                 "provider": hermes.get("provider"),
                 "auth_method": "configuração nativa",
                 "command": hermes.get("python_path"),
@@ -980,7 +981,7 @@ class MissionBroker:
         return str(row["setting_value"]) if row else "codex"
 
     def executor_selection_context(self, limit: int = 100) -> dict[str, Any]:
-        cards = self.available_executors()
+        cards = self.available_executors(probe=False)
         history = self.list(limit)
         context_cards: list[dict[str, Any]] = []
         for card in cards:
@@ -1671,6 +1672,17 @@ class MissionBroker:
         self._cline_info_cache = info
         return info
 
+    def _cached_cline_info(self) -> dict[str, Any]:
+        return {
+            "version": self._cline_package_version(self.cline_path),
+            "provider": self.cline_provider,
+            "model": self.cline_model,
+            "configured": False,
+            "auth_method": None,
+            "operational": self._cline_operational(),
+            "config_path": None,
+        }
+
     def _cline_operational(self) -> bool:
         with self._lock:
             row = self.connection.execute(
@@ -1688,8 +1700,8 @@ class MissionBroker:
             self.connection.commit()
         self._cline_info_cache = None
 
-    def _cline_configuration_label(self) -> str:
-        info = self._cline_info()
+    def _cline_configuration_label(self, info: dict[str, Any] | None = None) -> str:
+        info = info or self._cline_info()
         if not self._command_available(self.cline_path):
             return "não instalado"
         if not info.get("configured"):
@@ -1744,6 +1756,15 @@ class MissionBroker:
         self._goose_info_cache = info
         return info
 
+    def _cached_goose_info(self) -> dict[str, Any]:
+        return {
+            "version": None,
+            "provider": self.goose_provider,
+            "model": self.goose_model,
+            "configured": False,
+            "config_path": None,
+        }
+
     def _goose_configured(self) -> bool:
         return bool(self._goose_info().get("configured"))
 
@@ -1763,8 +1784,8 @@ class MissionBroker:
             )
             self.connection.commit()
 
-    def _goose_configuration_label(self) -> str:
-        info = self._goose_info()
+    def _goose_configuration_label(self, info: dict[str, Any] | None = None) -> str:
+        info = info or self._goose_info()
         if info.get("configured"):
             if not self._goose_operational():
                 return "configurado · execução não validada"
@@ -1818,6 +1839,19 @@ class MissionBroker:
         self._hermes_info_cache = info
         return info
 
+    def _cached_hermes_info(self) -> dict[str, Any]:
+        python_path = self.hermes_python_path
+        return {
+            "version": os.environ.get("MELO_HERMES_VERSION") if python_path else None,
+            "provider": self.hermes_provider or os.environ.get("MELO_HERMES_PROVIDER"),
+            "model": self.hermes_model or os.environ.get("MELO_HERMES_MODEL"),
+            "base_url": self.hermes_base_url or os.environ.get("MELO_HERMES_BASE_URL"),
+            "python_path": python_path,
+            "source_path": str(self._hermes_source_path(python_path)) if python_path and self._hermes_source_path(python_path) else None,
+            "configured": False,
+            "operational": self._hermes_validated(),
+        }
+
     def _hermes_validated(self) -> bool:
         with self._lock:
             row = self.connection.execute(
@@ -1835,12 +1869,12 @@ class MissionBroker:
             self.connection.commit()
         self._hermes_info_cache = None
 
-    def _hermes_available(self) -> bool:
-        info = self._hermes_info()
+    def _hermes_available(self, info: dict[str, Any] | None = None) -> bool:
+        info = info or self._hermes_info()
         return bool(info.get("python_path") and info.get("source_path") and info.get("operational"))
 
-    def _hermes_configuration_label(self) -> str:
-        info = self._hermes_info()
+    def _hermes_configuration_label(self, info: dict[str, Any] | None = None) -> str:
+        info = info or self._hermes_info()
         if not info.get("python_path"):
             return "não instalado"
         if not info.get("configured") and not (info.get("provider") and info.get("model") and info.get("base_url")):
@@ -1920,6 +1954,15 @@ class MissionBroker:
                 (conversation_id, limit),
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
+
+    def conversation_for_mission(self, mission_id: str) -> str | None:
+        self.show(mission_id)
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT conversation_id FROM cognitive_messages WHERE mission_id=? ORDER BY message_id DESC LIMIT 1",
+                (mission_id,),
+            ).fetchone()
+        return str(row["conversation_id"]) if row else None
 
     def delete_conversation(self, conversation_id: str) -> int:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", conversation_id):
@@ -2236,7 +2279,7 @@ class MissionBroker:
             )
             self.connection.commit()
 
-    def operational_traceability(self) -> dict[str, Any]:
+    def operational_traceability(self, *, probe: bool = True) -> dict[str, Any]:
         """Return the current canonical path and executor policy evidence."""
         persisted = {
             key: self.cognitive_setting(key)
@@ -2249,7 +2292,7 @@ class MissionBroker:
                 "mission.executors-001.note",
             )
         }
-        cards = {str(item["id"]): item for item in self.available_executors()}
+        cards = {str(item["id"]): item for item in self.available_executors(probe=probe)}
         try:
             policy = json.loads(persisted.get("architecture.executor_classification") or "{}")
         except (TypeError, json.JSONDecodeError):
@@ -2654,6 +2697,14 @@ class MissionBroker:
     def _artifact_previewable(mime: str) -> bool:
         return mime.startswith(("video/", "audio/", "image/", "text/")) or mime == "application/pdf"
 
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def artifacts(self, mission_id: str) -> list[dict[str, Any]]:
         workspace = self.authorized_workspace(mission_id)
         declarations = self._delivery_declarations(workspace)
@@ -2662,10 +2713,18 @@ class MissionBroker:
             relative = path.relative_to(workspace).as_posix()
             mime, _ = mimetypes.guess_type(path.name)
             declaration = declarations.get(relative, {})
+            try:
+                size = path.stat().st_size
+                if size <= 0:
+                    continue
+                sha256 = self._sha256_file(path)
+            except OSError:
+                continue
             artifacts.append({
                 "path": relative,
                 "location": str(path),
-                "size": path.stat().st_size,
+                "size": size,
+                "sha256": sha256,
                 "mime": mime or "application/octet-stream",
                 "role": "primary" if declaration else "supporting",
                 "is_primary": bool(declaration),

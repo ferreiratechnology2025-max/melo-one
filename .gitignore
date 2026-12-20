@@ -1,5 +1,8 @@
 # Runtime data: profiles, protected secrets, memory, SQLite and learned knowledge.
 data/
+!data/
+data/*
+!data/capabilities_manifest.json
 *.db
 *.db-*
 *.sqlite

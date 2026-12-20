@@ -19,6 +19,7 @@ $arguments = @(
   "--workpath", (Join-Path $buildRoot "work"),
   "--specpath", (Join-Path $buildRoot "spec"),
   "--paths", $repoRoot,
+  "--add-data", ((Join-Path $repoRoot "data\capabilities_manifest.json") + ";data"),
   "--additional-hooks-dir", (Join-Path $PSScriptRoot "hooks"),
   "--exclude-module", "torch",
   "--exclude-module", "torchvision",
